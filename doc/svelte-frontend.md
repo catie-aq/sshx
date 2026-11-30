@@ -73,7 +73,6 @@
 | `StickyNote.svelte` | Rich-text sticky note (Tiptap editor, color, font, resize) |
 | `TextBlock.svelte` | Editable rich text block on canvas |
 | `ImageWidget.svelte` | Image display widget on canvas |
-| `AppOverlayWidget.svelte` | Embedded iframe widget |
 | `FontSelector.svelte` | Font chooser dropdown |
 
 ### AI & IDE

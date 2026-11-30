@@ -31,12 +31,11 @@ install a codebase.**
 2. The end user receives **a single URL** — nothing to install, no SSH or API
    keys to manage, no environment to build.
 3. In the browser they get the whole workshop: the terminal to talk to Claude
-   Code, a **Claude activity feed** to follow what the agent does without
-   reading raw terminal output, **FileCards** to see the files it touches
-   without knowing git, an embedded **VS Code** to open the code, and the canvas
-   plus **screen sharing** for guidance — usable from a phone.
-4. A helper co-pilots live (cursors, chat, annotations), and the **admin API**
-   lets one shared server host many users.
+   Code, an embedded **VS Code** to open the code, drag-and-drop **file
+   upload** to the host, and the canvas with sticky notes for guidance — usable
+   from a phone.
+4. A helper co-pilots live (cursors, notes), and the **admin API** lets one
+   shared server host many users.
 
 Every feature thus plays two roles: a collaboration tool between developers,
 and a mediation layer that makes a coding agent usable by non-specialists.
@@ -47,13 +46,11 @@ administrator only sees metadata.
 
 | Feature | Status | Usage |
 |---|---|---|
-| **Claude Code integration** — transcripts are discovered automatically and streamed live: activity feed, active instances, execution graph, session timeline. A 200-event server buffer replays history on reconnect; sshx can start before Claude. | working | run `sshx` where Claude works (`--no-claude-tracking` to opt out) |
-| **Workspace analysis & canvas widgets** — FileCards (metadata, import graph, image previews), searchable file tree, library cards, Markdown sticky notes, Cmd+K palette. Positions and images persist in the workspace. | working | `sshx analyze`, then `sshx` (`--workspace`, `--no-workspace`) |
+| **Canvas widgets** — Markdown sticky notes, pasted images (also saved in `.sshx/images/` on the host), Cmd+K palette. Positions persist in the workspace. | working | note button / `N`, paste an image |
 | **Embedded VS Code** — OpenVSCode Server auto-downloaded and tunneled through the existing sshx connection (no extra port), with the `sshx-collab` extension syncing files, cursors and edit locks. | working | `sshx --ide` — see [below](#vs-code-ide-integration) |
-| **P2P screen sharing** — WebRTC between participants; the server only relays signaling, never media. | working | "Share your screen" toolbar button |
-| **Offscreen browser** — `sshx-browser` runs Chromium in Xvfb, streams VP8 and accepts remote keyboard/mouse. Frame ingestion works; relaying to viewers is not done yet. | partial | `sshx --with-browser <url>` (needs xvfb, chromium, ffmpeg) |
-| **React / Next.js observability** — injected dev-mode scripts show the component and source file under the cursor; "Show in SSHX" opens its FileCard on the canvas. | working | see [doc/observability](doc/observability) |
-| **Rich text, drawing, slideshow** — TipTap text blocks, free images, pen/highlighter layer with undo/redo, canvas regions presented as slides. | in progress | context menu, toolbar |
+| **P2P screen sharing** — WebRTC between participants; the server only relays signaling, never media. | hidden | code kept, toolbar button disabled (`SCREEN_SHARE_ENABLED` in `Toolbar.svelte`) |
+| **Offscreen browser** — `sshx-browser` runs Chromium in Xvfb, streams VP8 and accepts remote keyboard/mouse. Out of the current feature set. | disabled | code kept, `--with-browser` ignored (`WITH_BROWSER_ENABLED` in `crates/sshx/src/main.rs`) |
+| **File upload by drag-and-drop** — drop files from the desktop onto the page: they are saved on the host in `.sshx/uploads/` (end-to-end encrypted, streamed in chunks with a progress panel). Dropped onto a terminal, the saved path is typed into it, ready for Claude or a shell command; images dropped on the canvas become image widgets, as when pasted. | working | drag files onto the canvas or a terminal (write access needed) |
 | **Mobile support** — reworked touch gestures, toolbar and terminals for small screens. | working | open the URL on a phone |
 | **Session persistence** — widgets and notes survive restarts. | working | automatic |
 | **Custom session slugs** — readable URLs (`/s/<slug>`). | working | `--slug <name>` |

@@ -9,7 +9,7 @@ use sshx_core::{
     },
     Sid, Uid,
 };
-use sshx_server::web::protocol::{WsClient, WsWinsize};
+use sshx_server::web::protocol::{WsClient, WsUploadChunk, WsWinsize};
 use tokio::time::{self, Duration};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -20,7 +20,7 @@ pub mod common;
 #[tokio::test]
 async fn test_handshake() -> Result<()> {
     let server = TestServer::new().await;
-    let controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None).await?;
+    let controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None, None).await?;
     controller.close().await?;
     Ok(())
 }
@@ -29,7 +29,7 @@ async fn test_handshake() -> Result<()> {
 async fn test_command() -> Result<()> {
     let server = TestServer::new().await;
     let runner = Runner::Shell("/bin/bash".into());
-    let mut controller = Controller::new(&server.endpoint(), "", runner, false, None, None, None).await?;
+    let mut controller = Controller::new(&server.endpoint(), "", runner, false, None, None, None, None).await?;
 
     let session = server
         .state()
@@ -77,7 +77,7 @@ async fn test_ws_missing() -> Result<()> {
 async fn test_ws_basic() -> Result<()> {
     let server = TestServer::new().await;
 
-    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None).await?;
+    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None, None).await?;
     let name = controller.name().to_owned();
     let key = controller.encryption_key().to_owned();
     tokio::spawn(async move { controller.run().await });
@@ -109,7 +109,7 @@ async fn test_ws_basic() -> Result<()> {
 async fn test_ws_resize() -> Result<()> {
     let server = TestServer::new().await;
 
-    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None).await?;
+    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None, None).await?;
     let name = controller.name().to_owned();
     let key = controller.encryption_key().to_owned();
     tokio::spawn(async move { controller.run().await });
@@ -153,7 +153,7 @@ async fn test_ws_resize() -> Result<()> {
 async fn test_users_join() -> Result<()> {
     let server = TestServer::new().await;
 
-    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None).await?;
+    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None, None).await?;
     let name = controller.name().to_owned();
     let key = controller.encryption_key().to_owned();
     tokio::spawn(async move { controller.run().await });
@@ -182,7 +182,7 @@ async fn test_users_join() -> Result<()> {
 async fn test_users_metadata() -> Result<()> {
     let server = TestServer::new().await;
 
-    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None).await?;
+    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None, None).await?;
     let name = controller.name().to_owned();
     let key = controller.encryption_key().to_owned();
     tokio::spawn(async move { controller.run().await });
@@ -203,44 +203,13 @@ async fn test_users_metadata() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_chat_messages() -> Result<()> {
-    let server = TestServer::new().await;
-
-    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None).await?;
-    let name = controller.name().to_owned();
-    let key = controller.encryption_key().to_owned();
-    tokio::spawn(async move { controller.run().await });
-
-    let endpoint = server.ws_endpoint(&name);
-    let mut s1 = ClientSocket::connect(&endpoint, &key, None).await?;
-    let mut s2 = ClientSocket::connect(&endpoint, &key, None).await?;
-
-    s1.send(WsClient::SetName("billy".into())).await;
-    s1.send(WsClient::Chat("hello there!".into())).await;
-    s1.flush().await;
-
-    s2.flush().await;
-    assert_eq!(s2.messages.len(), 1);
-    assert_eq!(
-        s2.messages[0],
-        (s1.user_id, "billy".into(), "hello there!".into())
-    );
-
-    let mut s3 = ClientSocket::connect(&endpoint, &key, None).await?;
-    s3.flush().await;
-    assert_eq!(s1.messages.len(), 1);
-    assert_eq!(s3.messages.len(), 0);
-
-    Ok(())
-}
 
 #[tokio::test]
 async fn test_read_write_permissions() -> Result<()> {
     let server = TestServer::new().await;
 
     // create controller with read-only mode enabled
-    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, true, None, None, None).await?;
+    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, true, None, None, None, None).await?;
     let name = controller.name().to_owned();
     let key = controller.encryption_key().to_owned();
     let write_url = controller
@@ -290,82 +259,109 @@ async fn test_read_write_permissions() -> Result<()> {
     Ok(())
 }
 
-/// Verify that sending `RequestContextSnapshot` does NOT disconnect the WebSocket.
-///
-/// If socket.rs fails to deserialize this message, it closes the socket with an
-/// error. This test catches that regression.
+
+
+
+/// Send `content` as an encrypted file upload, in chunks of `chunk_size` bytes.
+async fn upload(s: &mut ClientSocket, key: &str, id: u32, name: &str, content: &[u8], chunk_size: usize) {
+    let encrypt = Encrypt::new(key);
+    let enc_base = 0x1234_5678_9abc;
+    let mut pos = 0;
+    loop {
+        let end = (pos + chunk_size).min(content.len());
+        let data = encrypt.segment(0x300000000, enc_base + pos as u64, &content[pos..end]);
+        s.send(WsClient::UploadChunk(WsUploadChunk {
+            id,
+            name: name.into(),
+            size: content.len() as u64,
+            pos: pos as u64,
+            enc_base,
+            data: data.into(),
+        }))
+        .await;
+        pos = end;
+        if pos >= content.len() {
+            break;
+        }
+    }
+}
+
 #[tokio::test]
-async fn test_context_snapshot_no_disconnect() -> Result<()> {
+async fn test_file_upload() -> Result<()> {
     let server = TestServer::new().await;
-    let mut controller =
-        Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None).await?;
+
+    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None, None).await?;
     let name = controller.name().to_owned();
     let key = controller.encryption_key().to_owned();
+    let upload_dir = controller.upload_dir().to_owned();
     tokio::spawn(async move { controller.run().await });
 
     let mut s = ClientSocket::connect(&server.ws_endpoint(&name), &key, None).await?;
     s.flush().await;
 
-    // This must NOT close the WebSocket.
-    s.send(WsClient::RequestContextSnapshot).await;
+    let content: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    upload(&mut s, &key, 77, "notes de réunion.txt", &content, 64 * 1024).await;
+    time::sleep(Duration::from_millis(300)).await;
     s.flush().await;
 
-    // Verify the connection is still alive by sending a Ping and getting a Pong.
-    s.send(WsClient::Ping(999)).await;
-    // Give the server a moment to reply.
-    time::sleep(Duration::from_millis(100)).await;
-    s.flush().await;
+    // One progress report per chunk, the last one carrying the saved path.
+    assert_eq!(s.upload_statuses.len(), 5);
+    let (id, received, path, error) = s.upload_statuses.last().unwrap().clone();
+    assert_eq!((id, received, error.as_str()), (77, content.len() as u64, ""));
+    assert_eq!(std::path::PathBuf::from(&path), upload_dir.join("notes de réunion.txt"));
+    assert_eq!(tokio::fs::read(&path).await?, content);
 
-    // If the socket disconnected, recv() would return None and flush() would
-    // exit early. We can't easily assert pong arrived via flush(), so just
-    // assert we didn't panic getting here, and additionally send a Create to
-    // confirm the socket still works for write operations.
-    s.send(WsClient::Create(0, 0)).await;
+    // An unknown upload continuation is rejected with an error.
+    s.upload_statuses.clear();
+    s.send(WsClient::UploadChunk(WsUploadChunk {
+        id: 78,
+        name: "x".into(),
+        size: 10,
+        pos: 5,
+        enc_base: 0,
+        data: vec![0; 5].into(),
+    }))
+    .await;
+    time::sleep(Duration::from_millis(200)).await;
     s.flush().await;
-    assert_eq!(s.shells.len(), 1, "WebSocket must remain connected after RequestContextSnapshot");
+    assert_eq!(s.upload_statuses.len(), 1);
+    assert!(!s.upload_statuses[0].3.is_empty());
 
+    tokio::fs::remove_dir_all(&upload_dir).await.ok();
     Ok(())
 }
 
-/// Verify the full context snapshot delivery path:
-/// server-side `deliver_context_snapshot()` broadcasts to all WebSocket clients.
 #[tokio::test]
-async fn test_context_snapshot_delivered() -> Result<()> {
+async fn test_file_upload_read_only() -> Result<()> {
     let server = TestServer::new().await;
-    let mut controller =
-        Controller::new(&server.endpoint(), "", Runner::Echo, false, None, None, None).await?;
+
+    let mut controller = Controller::new(&server.endpoint(), "", Runner::Echo, true, None, None, None, None).await?;
     let name = controller.name().to_owned();
     let key = controller.encryption_key().to_owned();
+    let upload_dir = controller.upload_dir().to_owned();
     tokio::spawn(async move { controller.run().await });
 
-    let session = server.state().lookup(&name).context("session not found")?;
-
+    // Connect without the write password.
     let mut s = ClientSocket::connect(&server.ws_endpoint(&name), &key, None).await?;
     s.flush().await;
-
-    // Directly inject a snapshot (simulates the CLI completing its capture).
-    session.deliver_context_snapshot("test ANSI output \x1b[32mgreen\x1b[0m".to_string());
-
-    // Allow the broadcast to propagate.
-    time::sleep(Duration::from_millis(100)).await;
+    upload(&mut s, &key, 5, "nope.txt", b"hello", 1024).await;
     s.flush().await;
 
-    assert_eq!(s.context_snapshots.len(), 1);
-    assert_eq!(s.context_snapshots[0], "test ANSI output \x1b[32mgreen\x1b[0m");
-
+    assert_eq!(s.upload_statuses.len(), 1);
+    assert!(s.upload_statuses[0].3.contains("write access"));
+    assert!(!upload_dir.join("nope.txt").exists());
     Ok(())
 }
 
-/// Full gRPC round-trip: WS RequestContextSnapshot → update_tx → gRPC stream →
-/// mock CLI receives ContextSnapshotRequest → replies ContextSnapshot → WS broadcast.
+/// A CLI that does not announce the "upload" capability (older version) gets
+/// no chunks: the browser is told right away instead of waiting for a timeout.
 #[tokio::test]
-async fn test_context_snapshot_grpc_roundtrip() -> Result<()> {
+async fn test_file_upload_old_cli() -> Result<()> {
     let server = TestServer::new().await;
     let mut grpc = server.grpc_client().await;
-
-    // 1. Create session via gRPC Open.
     let open_resp = grpc
         .open(OpenRequest {
+            custom_name: None,
             origin: server.endpoint(),
             encrypted_zeros: Encrypt::new("").zeros().into(),
             name: String::new(),
@@ -374,58 +370,36 @@ async fn test_context_snapshot_grpc_roundtrip() -> Result<()> {
         })
         .await?
         .into_inner();
-    let name = open_resp.name;
-    let token = open_resp.token;
+    let (name, token) = (open_resp.name, open_resp.token);
 
-    // 2. Connect a WebSocket browser client.
+    // Old-style hello: "name,token,ide" without "upload".
+    let (cli_tx, cli_rx) = tokio::sync::mpsc::unbounded_channel::<ClientUpdate>();
+    cli_tx.send(ClientUpdate {
+        client_message: Some(GrpcClientMessage::Hello(format!("{name},{token},ide"))),
+    })?;
+    let mut server_stream = grpc.channel(UnboundedReceiverStream::new(cli_rx)).await?.into_inner();
+
     let mut ws = ClientSocket::connect(&server.ws_endpoint(&name), "", None).await?;
     ws.flush().await;
+    assert!(ws.ide_available, "other capability flags still parsed");
 
-    // 3. Set up a mock CLI gRPC channel via an unbounded channel.
-    let (cli_tx, cli_rx) = tokio::sync::mpsc::unbounded_channel::<ClientUpdate>();
-    // Send Hello — required as the very first message by grpc.rs.
-    cli_tx.send(ClientUpdate {
-        client_message: Some(GrpcClientMessage::Hello(format!("{name},{token}"))),
-    })?;
-    let stream = UnboundedReceiverStream::new(cli_rx);
-    let mut server_stream = grpc.channel(stream).await?.into_inner();
+    upload(&mut ws, "", 3, "a.txt", b"abc", 1024).await;
+    ws.flush().await;
+    assert_eq!(ws.upload_statuses.len(), 1);
+    assert!(ws.upload_statuses[0].3.contains("sshx update"));
 
-    // 4. Spawn mock-CLI task: watch for ContextSnapshotRequest, reply with ContextSnapshot.
-    let cli_tx2 = cli_tx.clone();
-    tokio::spawn(async move {
+    // Nothing was forwarded to the CLI.
+    let forwarded = time::timeout(Duration::from_millis(200), async {
         while let Some(Ok(update)) = server_stream.next().await {
-            if let Some(sshx_core::proto::server_update::ServerMessage::ContextSnapshotRequest(_)) =
-                update.server_message
-            {
-                cli_tx2
-                    .send(ClientUpdate {
-                        client_message: Some(GrpcClientMessage::ContextSnapshot(
-                            b"## Test Context\nTokens: 42k\n".to_vec().into(),
-                        )),
-                    })
-                    .ok();
-                break;
+            if let Some(ServerMessage::FileChunk(_)) = update.server_message {
+                return true;
             }
         }
-    });
-
-    // Allow the gRPC channel to establish before triggering the request.
-    time::sleep(Duration::from_millis(50)).await;
-
-    // 5. Browser sends RequestContextSnapshot over WebSocket.
-    ws.send(WsClient::RequestContextSnapshot).await;
-
-    // 6. Allow time for the full round-trip (WS → session → gRPC → mock CLI → gRPC → session → WS).
-    time::sleep(Duration::from_millis(500)).await;
-    ws.flush().await;
-
-    // 7. Assert the snapshot arrived at the browser WebSocket client.
-    assert_eq!(
-        ws.context_snapshots.len(),
-        1,
-        "WsServer::ContextSnapshot should have been received"
-    );
-    assert_eq!(ws.context_snapshots[0], "## Test Context\nTokens: 42k\n");
-
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(!forwarded);
+    drop(cli_tx);
     Ok(())
 }

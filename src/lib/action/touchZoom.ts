@@ -53,6 +53,11 @@ const MIN_ZOOM = 0.35;
 const MAX_ZOOM = 2;
 export const INITIAL_ZOOM = 1.0;
 
+/** Whether any input device is a precise pointer (mouse, trackpad, pen). */
+function hasFinePointer(): boolean {
+  return typeof window !== "undefined" && window.matchMedia("(any-pointer: fine)").matches;
+}
+
 export class TouchZoom {
   #node: HTMLElement;
   #scrollingAnchor: HTMLElement | Document;
@@ -79,6 +84,22 @@ export class TouchZoom {
   zoom = INITIAL_ZOOM;
 
   #preventGesture = (event: TouchEvent) => event.preventDefault();
+
+  /**
+   * Left-button mouse drags pan only when they start on the empty canvas, so
+   * dragging inside a terminal (text selection) or a widget does not pan.
+   */
+  #leftDragBlocked = false;
+  #handlePointerDownCapture = (e: PointerEvent) => {
+    this.#leftDragBlocked =
+      e.pointerType === "mouse" && e.button === 0 && e.target !== this.#node;
+  };
+  /** Dragging the empty canvas pans: don't let it start a text selection. */
+  #handleMouseDown = (e: MouseEvent) => {
+    if (e.button !== 0 || e.target !== this.#node) return;
+    e.preventDefault();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  };
 
   #handleGlobalWheel = (e: WheelEvent) => {
     if (!(e.altKey || e.ctrlKey || e.metaKey) || e.buttons !== 0) return;
@@ -111,6 +132,8 @@ export class TouchZoom {
     // @ts-ignore
     document.addEventListener("gesturechange", this.#preventGesture);
     window.addEventListener("wheel", this.#handleGlobalWheel, { passive: false });
+    node.addEventListener("pointerdown", this.#handlePointerDownCapture, true);
+    node.addEventListener("mousedown", this.#handleMouseDown);
 
     this.#updateBounds();
     window.addEventListener("resize", this.#updateBoundsD);
@@ -142,7 +165,10 @@ export class TouchZoom {
         },
         drag: {
           filterTaps: false,
-          pointer: { keys: false, buttons: 4, touch: true },
+          // Left button (1) on the empty canvas, or middle button (4) anywhere.
+          // Touch events only on touch-only devices: with `touch: true`,
+          // use-gesture ignores the mouse entirely on touchscreen laptops.
+          pointer: { keys: false, buttons: [1, 4], touch: !hasFinePointer() },
         },
       },
     );
@@ -323,8 +349,9 @@ export class TouchZoom {
   #handleDrag: Handler<
     "drag",
     MouseEvent | PointerEvent | TouchEvent | KeyboardEvent
-  > = ({ delta, elapsedTime }) => {
+  > = ({ delta, elapsedTime, buttons }) => {
     if (this.isPinching) return; // Don't pan during pinch-zoom
+    if (this.#leftDragBlocked && buttons === 1) return;
     if (delta[0] === 0 && delta[1] === 0 && elapsedTime < 200) return;
     this.center = Vec.sub(this.center, Vec.div(delta, this.zoom));
     this.#moved();
@@ -339,6 +366,8 @@ export class TouchZoom {
 
       window.removeEventListener("resize", this.#updateBoundsD);
       window.removeEventListener("wheel", this.#handleGlobalWheel);
+      this.#node.removeEventListener("pointerdown", this.#handlePointerDownCapture, true);
+      this.#node.removeEventListener("mousedown", this.#handleMouseDown);
       this.#scrollingAnchor.removeEventListener("scroll", this.#updateBoundsD);
 
       this.#resizeObserver.disconnect();

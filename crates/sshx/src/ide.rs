@@ -1,7 +1,7 @@
 //! Manages the OpenVSCode Server process on the client machine,
 //! including a local sync HTTP server for the sshx-collab extension.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -247,6 +247,33 @@ pub struct IdeManager {
     sync_port: Option<u16>,
 }
 
+/// VS Code settings seeded into `<user-data-dir>/User/settings.json`
+/// (key, JSON value).
+///
+/// In the browser, VS Code keeps the user's own settings in IndexedDB and
+/// ignores this file for most keys. Kept for the server-side settings it has
+/// always held.
+const USER_SETTINGS: &[(&str, &str)] = &[
+    // Use keyCode for non-standard keyboard layouts.
+    ("keyboard.dispatch", r#""keyCode""#),
+    // No integrated terminal: sshx canvas terminals are used instead.
+    ("terminal.integrated.enabled", "false"),
+];
+
+/// VS Code settings seeded into `<user-data-dir>/Machine/settings.json`, the
+/// "Remote" settings that the browser workbench does read. They override the
+/// browser's user settings, and picking another theme in VS Code writes there.
+const MACHINE_SETTINGS: &[(&str, &str)] = &[
+    // Dark theme, to match the sshx canvas (the web default is light).
+    ("workbench.colorTheme", r#""Default Dark Modern""#),
+    // Keep the secondary side bar (Chat / Agents) closed by default.
+    ("workbench.secondarySideBar.defaultVisibility", r#""hidden""#),
+    // No welcome page, walkthroughs or tips.
+    ("workbench.startupEditor", r#""none""#),
+    ("workbench.welcomePage.walkthroughs.openOnInstall", "false"),
+    ("workbench.tips.enabled", "false"),
+];
+
 impl IdeManager {
     /// Create a new IDE manager with the given binary path, IDE instance ID, session name, and workspace directory.
     ///
@@ -333,7 +360,8 @@ impl IdeManager {
         }
 
         // Seed default VS Code settings if they don't exist yet.
-        self.seed_default_settings();
+        seed_settings(&self.user_data_dir.join("User"), USER_SETTINGS);
+        seed_settings(&self.user_data_dir.join("Machine"), MACHINE_SETTINGS);
 
         // Find a free port.
         let port = find_free_port().context("failed to find a free port")?;
@@ -394,68 +422,6 @@ impl IdeManager {
         Ok(())
     }
 
-    /// Ensure default VS Code settings exist.
-    ///
-    /// Seeds `keyboard.dispatch = "keyCode"` and `terminal.integrated.enabled = false`.
-    fn seed_default_settings(&self) {
-        let settings_dir = self.user_data_dir.join("User");
-        let settings_file = settings_dir.join("settings.json");
-
-        if let Err(e) = std::fs::create_dir_all(&settings_dir) {
-            warn!("failed to create VS Code settings dir: {e}");
-            return;
-        }
-
-        // Read existing settings (or start from an empty object).
-        let mut obj: serde_json::Map<String, serde_json::Value> = if settings_file.exists() {
-            match std::fs::read_to_string(&settings_file) {
-                Ok(contents) => serde_json::from_str(&contents).unwrap_or_default(),
-                Err(e) => {
-                    warn!("failed to read VS Code settings: {e}");
-                    return;
-                }
-            }
-        } else {
-            serde_json::Map::new()
-        };
-
-        let mut changed = false;
-
-        // Keyboard dispatch: use keyCode for non-standard layouts.
-        if !obj.contains_key("keyboard.dispatch") {
-            obj.insert(
-                "keyboard.dispatch".into(),
-                serde_json::Value::String("keyCode".into()),
-            );
-            changed = true;
-        }
-
-        // Disable integrated terminal — users use sshx canvas terminals instead.
-        if !obj.contains_key("terminal.integrated.enabled") {
-            obj.insert(
-                "terminal.integrated.enabled".into(),
-                serde_json::Value::Bool(false),
-            );
-            changed = true;
-        }
-
-        if changed {
-            match serde_json::to_string_pretty(&obj) {
-                Ok(json) => {
-                    if let Err(e) = std::fs::write(&settings_file, json) {
-                        warn!("failed to write VS Code settings: {e}");
-                    } else {
-                        debug!(
-                            path = %settings_file.display(),
-                            "seeded VS Code settings"
-                        );
-                    }
-                }
-                Err(e) => warn!("failed to serialize VS Code settings: {e}"),
-            }
-        }
-    }
-
     /// Stop the OpenVSCode Server process gracefully.
     pub async fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -489,4 +455,63 @@ fn find_free_port() -> Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     Ok(port)
+}
+
+/// Write each missing key of `defaults` into `<settings_dir>/settings.json`.
+///
+/// Existing values are kept, so a setting the user changed in VS Code wins.
+fn seed_settings(settings_dir: &Path, defaults: &[(&str, &str)]) {
+    let settings_file = settings_dir.join("settings.json");
+
+    if let Err(e) = std::fs::create_dir_all(settings_dir) {
+        warn!("failed to create VS Code settings dir: {e}");
+        return;
+    }
+
+    // Read existing settings (or start from an empty object).
+    let mut obj: serde_json::Map<String, serde_json::Value> = if settings_file.exists() {
+        match std::fs::read_to_string(&settings_file) {
+            Ok(contents) => match serde_json::from_str(&contents) {
+                Ok(obj) => obj,
+                Err(e) => {
+                    // Likely JSONC (comments, trailing commas) written by
+                    // the user: leave it alone rather than overwrite it.
+                    warn!("VS Code settings are not plain JSON, not seeding defaults: {e}");
+                    return;
+                }
+            },
+            Err(e) => {
+                warn!("failed to read VS Code settings: {e}");
+                return;
+            }
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    let mut changed = false;
+
+    for (key, value) in defaults {
+        if !obj.contains_key(*key) {
+            let value = serde_json::from_str(value).expect("valid default setting");
+            obj.insert((*key).into(), value);
+            changed = true;
+        }
+    }
+
+    if changed {
+        match serde_json::to_string_pretty(&obj) {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(&settings_file, json) {
+                    warn!("failed to write VS Code settings: {e}");
+                } else {
+                    debug!(
+                        path = %settings_file.display(),
+                        "seeded VS Code settings"
+                    );
+                }
+            }
+            Err(e) => warn!("failed to serialize VS Code settings: {e}"),
+        }
+    }
 }

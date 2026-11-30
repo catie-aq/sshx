@@ -58,14 +58,12 @@
 
   function badgeClass(type: SearchItemType): string {
     if (type === "terminal") return "bg-indigo-500/20 text-indigo-400";
-    if (type === "fileTree") return "bg-yellow-500/20 text-yellow-300";
     return "bg-emerald-500/20 text-emerald-400";
   }
 
   function badgeLabel(type: SearchItemType): string {
     if (type === "terminal") return "Terminal";
-    if (type === "fileTree") return "Tree";
-    return "File";
+    return type;
   }
 </script>
 

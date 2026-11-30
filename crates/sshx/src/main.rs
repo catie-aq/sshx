@@ -1,22 +1,20 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ansi_term::Color::{Cyan, Fixed, Green, White, Yellow};
+use ansi_term::Color::{Cyan, Fixed, Green, Yellow};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use sshx::{
-    analyze::{AnalysisDb, ANALYSIS_FILENAME},
-    controller::Controller,
-    runner::Runner,
-    terminal::get_default_shell,
-    workspace::{send_widget_names, spawn_claude_pid_tracker, spawn_claude_tracker, spawn_source_analyzer},
-};
+use sshx::{controller::Controller, runner::Runner, terminal::get_default_shell};
 use tokio::signal;
 use tracing::{error, warn};
 
 // ---------------------------------------------------------------------------
 // CLI definition
 // ---------------------------------------------------------------------------
+
+/// The offscreen browser (`--with-browser`, sshx-browser) is outside the
+/// current feature set. Its code is kept: set this to true to bring it back.
+const WITH_BROWSER_ENABLED: bool = false;
 
 /// A secure web-based, collaborative terminal.
 #[derive(Parser, Debug)]
@@ -58,28 +56,28 @@ struct Args {
     #[clap(long)]
     enable_readers: bool,
 
-    /// Workspace root to stream to the browser (default: current directory).
-    /// Reads `.sshx-analysis.json` if present; falls back to an inline scan.
+    /// Folder opened by the embedded VS Code (default: current directory).
     #[clap(long)]
     workspace: Option<PathBuf>,
 
-    /// Disable workspace file streaming entirely.
-    #[clap(long)]
+    /// No longer has any effect (workspace streaming was removed); kept so
+    /// existing scripts keep working.
+    #[clap(long, hide = true)]
     no_workspace: bool,
 
-    /// Disable Claude Code JSONL event tracking.
-    #[clap(long)]
+    /// No longer has any effect (Claude session tracking was removed); kept
+    /// so existing scripts keep working.
+    #[clap(long, hide = true)]
     no_claude_tracking: bool,
 
     /// Launch sshx-browser alongside this session, opening the given URL.
-    /// The session name, token and server are forwarded automatically.
-    /// Example: --with-browser https://example.com
-    #[clap(long, value_name = "URL")]
+    /// Disabled (see `WITH_BROWSER_ENABLED`): accepted but ignored.
+    #[clap(long, value_name = "URL", hide = true)]
     with_browser: Option<String>,
 
     /// Browser binary forwarded to sshx-browser's --browser flag.
-    /// Only used when --with-browser is set.
-    #[clap(long, value_name = "BIN", env = "SSHX_BROWSER")]
+    /// Disabled along with --with-browser.
+    #[clap(long, value_name = "BIN", env = "SSHX_BROWSER", hide = true)]
     browser_bin: Option<String>,
 
     /// Path to the `openvscode-server` binary. When set, enables the IDE
@@ -97,31 +95,6 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Analyze the workspace and write source metadata to
-    /// `.sshx-analysis.json`.
-    ///
-    /// This command scans every source file (Rust, TypeScript, Svelte, …),
-    /// extracts import/export graphs, line counts, and file timestamps, then
-    /// writes a structured JSON database to the workspace root.
-    ///
-    /// The file is read by `sshx` at session start and streamed to the browser
-    /// so the FileTree and FileCard widgets are populated.  Re-running this
-    /// command while a session is live will push an update to all connected
-    /// browsers automatically.
-    ///
-    /// AI descriptions are left empty by default; they can be filled in
-    /// on-demand from the browser UI.
-    Analyze {
-        /// Root directory to analyse (default: current directory).
-        #[clap(long, value_name = "PATH")]
-        workspace: Option<PathBuf>,
-
-        /// Output file path.
-        /// Defaults to `<workspace>/.sshx-analysis.json`.
-        #[clap(long, value_name = "FILE")]
-        output: Option<PathBuf>,
-    },
-
     /// Update sshx to the latest release published by the server.
     Update {
         /// Only check whether an update is available.
@@ -165,9 +138,6 @@ fn main() -> ExitCode {
 async fn run(args: Args) -> Result<()> {
     sshx::update::cleanup_old_exe();
     match args.command {
-        Some(Commands::Analyze { workspace, output }) => {
-            run_analyze(workspace, output).await
-        }
         Some(Commands::Update { check, force }) => run_update(&args.server, check, force).await,
         None => run_session(args).await,
     }
@@ -226,78 +196,6 @@ async fn run_update(server: &str, check: bool, force: bool) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// `sshx analyze`
-// ---------------------------------------------------------------------------
-
-async fn run_analyze(workspace: Option<PathBuf>, output: Option<PathBuf>) -> Result<()> {
-    let root = match workspace {
-        Some(p) => p,
-        None => std::env::current_dir()?,
-    };
-    let root = root.canonicalize().unwrap_or(root);
-    let out_path = output.unwrap_or_else(|| root.join(ANALYSIS_FILENAME));
-
-    println!(
-        "\n  {} Scanning {}…\n",
-        Green.bold().paint("sshx analyze"),
-        Fixed(8).paint(root.display().to_string()),
-    );
-
-    // Build fresh analysis.
-    let fresh = AnalysisDb::build(&root)?;
-
-    // Merge with any existing file to preserve previously-written descriptions.
-    let db = match AnalysisDb::load(&out_path)? {
-        Some(existing) => fresh.merge_with_existing(&existing),
-        None => fresh,
-    };
-
-    // Write.
-    db.save(&out_path)?;
-
-    // Summary table.
-    let total = db.file_count();
-    let described = db.described_count();
-
-    // Group by kind.
-    let mut by_kind: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for entry in db.files.values() {
-        *by_kind.entry(entry.kind.as_str()).or_default() += 1;
-    }
-    let mut by_kind: Vec<(&str, usize)> = by_kind.into_iter().collect();
-    by_kind.sort_by_key(|(k, _)| *k);
-
-    println!(
-        "  {}  {}",
-        Green.paint("✓"),
-        White.bold().paint(format!("{total} files indexed")),
-    );
-    for (kind, count) in &by_kind {
-        println!("      {:<12} {}", Fixed(8).paint(*kind), count);
-    }
-    println!(
-        "\n  {}  descriptions: {}/{total}",
-        Yellow.paint("ℹ"),
-        described,
-    );
-    println!(
-        "\n  {}  {}\n",
-        Green.paint("→"),
-        Cyan.underline().paint(out_path.display().to_string()),
-    );
-
-    if described < total {
-        println!(
-            "  {} To add AI descriptions, open the Workspace panel in the browser\n  {} and click \"Describe\" on individual files or the whole project.\n",
-            Fixed(8).paint("tip"),
-            Fixed(8).paint("   "),
-        );
-    }
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // `sshx` (default session)
 // ---------------------------------------------------------------------------
 
@@ -337,6 +235,10 @@ fn print_greeting(shell: &str, controller: &Controller) {
 }
 
 async fn run_session(args: Args) -> Result<()> {
+    if args.with_browser.is_some() && !WITH_BROWSER_ENABLED {
+        warn!("--with-browser is disabled in this version and was ignored");
+    }
+
     let shell = match args.shell {
         Some(shell) => shell,
         None => get_default_shell().await,
@@ -378,22 +280,10 @@ async fn run_session(args: Args) -> Result<()> {
             args.enable_readers,
             Some(std::path::PathBuf::from(sshx::controller::SESSION_DIR)),
             openvscode_bin,
-            workspace_root.clone(),
+            workspace_root,
             args.slug,
         )
         .await?;
-
-    // Spawn workspace intelligence tasks.
-    if !args.no_workspace {
-        let workspace_root = workspace_root.unwrap_or_else(|| PathBuf::from("."));
-        spawn_source_analyzer(workspace_root, controller.output_sender());
-    }
-    if !args.no_claude_tracking {
-        spawn_claude_tracker(controller.output_sender());
-        spawn_claude_pid_tracker(controller.output_sender());
-    }
-    // Send persisted widget names to the server so they survive restarts.
-    send_widget_names(&controller.output_sender()).await;
 
     if args.quiet {
         if let Some(write_url) = controller.write_url() {
@@ -421,7 +311,7 @@ async fn run_session(args: Args) -> Result<()> {
     }
 
     // Spawn sshx-browser if requested.
-    let mut browser_child = if let Some(browser_url) = &args.with_browser {
+    let mut browser_child = if let Some(browser_url) = args.with_browser.as_ref().filter(|_| WITH_BROWSER_ENABLED) {
         match spawn_sshx_browser(&args.server, controller.name(), controller.token(), browser_url, args.browser_bin.as_deref()) {
             Ok(child) => {
                 if !args.quiet {

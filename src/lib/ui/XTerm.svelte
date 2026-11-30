@@ -76,6 +76,13 @@
   export let termEl: HTMLDivElement = null as any; // suppress "missing prop" warning
   let term: Terminal | null = null;
 
+  /** Paste text as if typed (honors bracketed paste mode), then focus. */
+  export function paste(text: string) {
+    if (!term) return;
+    term.paste(text);
+    term.focus();
+  }
+
   $: theme = themes[$settings.theme];
 
   $: if (term) {

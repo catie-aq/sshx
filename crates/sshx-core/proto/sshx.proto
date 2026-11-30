@@ -80,42 +80,22 @@ message EditLockRequest {
 
 // Bidirectional streaming update from the client.
 message ClientUpdate {
+  // Removed: source_metadata, claude_event, widget_names, context_snapshot.
+  reserved 10, 11, 16, 24;
+
   oneof client_message {
     string hello = 1;           // First stream message: "name,token".
     TerminalData data = 2;      // Stream data from the terminal.
     NewShell created_shell = 3; // Acknowledge that a new shell was created.
     uint32 closed_shell = 4;    // Acknowledge that a shell was closed.
-    bytes source_metadata = 10;  // zstd-compressed JSON Vec<WsSourceFile>.
-    bytes claude_event = 11;     // JSON-encoded WsClaudeEvent.
     fixed64 pong = 14;           // Response for latency measurement.
     string error = 15;
-    bytes widget_names = 16;     // JSON-encoded map<instanceId, name> on startup.
     HttpTunnelResponse http_tunnel_response = 20; // Tunneled HTTP response from the CLI.
     WsTunnelFrame ws_tunnel_frame = 21;           // Tunneled WebSocket frame from the CLI.
     IdeStateUpdate ide_state = 22;                // Local IDE state from extension via sync endpoint.
     EditLockRequest edit_lock_request = 23;       // Request/release an edit lock from the extension.
-    bytes context_snapshot = 24;                  // Raw ANSI output from `claude --resume <id> /context`.
+    FileUploadStatus file_upload_status = 25;     // Progress / result of a browser file upload.
   }
-}
-
-// Request the CLI client to generate AI descriptions for a list of files.
-message DescribeFilesRequest {
-  repeated string paths = 1; // Relative paths to describe (empty = all files).
-}
-
-// Request the CLI to persist updated metadata for a single source file.
-message UpdateFileMetadata {
-  string path = 1;         // Relative file path.
-  string image_path = 2;   // Image URL/path (empty = no change).
-  string description = 3;  // Updated description (empty = no change).
-  uint32 widget_w = 4;     // Widget width in pixels (0 = no change).
-  uint32 widget_h = 5;     // Widget height in pixels (0 = no change).
-}
-
-// Request the CLI to persist a user-set name for a canvas widget.
-message SetWidgetNameRequest {
-  string instance_id = 1; // Stable instance ID (Claude session UUID).
-  string name = 2;        // User-set name (empty = remove).
 }
 
 // Push an image file to the CLI client for local storage.
@@ -123,6 +103,27 @@ message ImageFile {
   string name = 1;     // User-defined filename (e.g., "screenshot.png").
   bytes data = 2;      // Raw image bytes.
   string old_name = 3; // Previous filename — CLI deletes this after saving the new file.
+}
+
+// One chunk of a file uploaded from the browser (drag-and-drop), relayed to the CLI.
+//
+// Chunks of an upload arrive in order. `data` is end-to-end encrypted with the
+// session key: stream number 0x300000000, offset `enc_base + pos`.
+message FileChunk {
+  uint32 id = 1;        // Upload ID, chosen at random by the browser.
+  string name = 2;      // Original filename (sanitized by the CLI).
+  uint64 size = 3;      // Total file size in bytes.
+  uint64 pos = 4;       // Byte position of this chunk within the file.
+  uint64 enc_base = 5;  // Encryption offset base for this upload.
+  bytes data = 6;       // Encrypted chunk bytes.
+}
+
+// Progress or final result of a file upload, reported by the CLI.
+message FileUploadStatus {
+  uint32 id = 1;        // Upload ID from FileChunk.
+  uint64 received = 2;  // Bytes written to disk so far.
+  string path = 3;      // Absolute path of the saved file, set once complete.
+  string error = 4;     // Non-empty if the upload failed (and was aborted).
 }
 
 // An input event (mouse/keyboard) to be injected into an offscreen browser display.
@@ -162,25 +163,25 @@ message WsTunnelFrame {
 
 // Bidirectional streaming update from the server.
 message ServerUpdate {
+  // Removed: describe_files, update_file_metadata, set_widget_name, context_snapshot_request.
+  reserved 12, 13, 17, 24;
+
   oneof server_message {
     TerminalInput input = 1;   // Remote input bytes, received from the user.
     NewShell create_shell = 2; // ID of a new shell.
     uint32 close_shell = 3;    // ID of a shell to close.
     SequenceNumbers sync = 4;  // Periodic sequence number sync.
     TerminalSize resize = 5;   // Resize a terminal window.
-    DescribeFilesRequest describe_files = 12;          // Request AI descriptions.
-    UpdateFileMetadata update_file_metadata = 13;      // Persist updated file metadata.
     fixed64 ping = 14;                                 // Request a pong, with the timestamp.
     string error = 15;
     BrowserInputEvent browser_input = 16;              // Forward input to offscreen browser.
-    SetWidgetNameRequest set_widget_name = 17;         // Persist a widget name.
     ImageFile image_file = 18;                         // Push image bytes to CLI for local storage.
     bytes session_snapshot = 19;                       // Full session state snapshot (JSON) for persistence.
     HttpTunnelRequest http_tunnel_request = 20;        // Tunnel an HTTP request to the CLI.
     WsTunnelFrame ws_tunnel_frame = 21;                // Tunnel a WebSocket frame to the CLI.
     IdeStateUpdate ide_state = 22;                     // Remote IDE state update for sync to extension.
     bytes edit_lock_status = 23;                       // JSON-encoded WsEditLock for the CLI extension.
-    bytes context_snapshot_request = 24;              // Empty payload — triggers CLI to capture /context output.
+    FileChunk file_chunk = 25;                         // A chunk of a file uploaded from the browser.
   }
 }
 

@@ -68,21 +68,6 @@ Modal dialog for setting your display name before joining as a named participant
 
 ---
 
-### Chat
-
-#### `Chat.svelte`
-Full chat panel — message history + input field.
-
-**Props:** `messages: ChatMessage[]`, `users: Map<Uid, WsUser>`, `myUid: Uid`
-
-**Events:** `on:send (text: string)`
-
-- Groups consecutive messages from the same sender
-- Auto-scrolls to the latest message
-- Submit with **Enter** key (Shift+Enter for newline)
-- Displays sender's colored avatar dot
-
----
 
 ### Navigation & Menus
 
@@ -91,9 +76,9 @@ Top navigation bar with action buttons.
 
 **Props:** `canWrite: boolean`, `shells: Map<Sid, WsWinsize>`
 
-**Events:** `on:newTerminal`, `on:openChat`, `on:openSettings`, `on:openMenu`
+**Events:** `on:create`, `on:createNote`, `on:settings`, `on:networkInfo`, `on:search`, `on:openIde`
 
-Buttons: Add Terminal (+), Chat, Settings, Info/Menu
+Buttons: new terminal, sticky note (N), VS Code editors, search, share URL, settings, network info. Screen share is hidden behind `SCREEN_SHARE_ENABLED`.
 
 #### `OverlayMenu.svelte`
 Slide-in menu panel (for NetworkInfo, NameList, etc.).
@@ -188,7 +173,6 @@ Session.svelte
 ├── XTerm.svelte           (one per shell)
 │   └── [typeahead addon]
 ├── LiveCursor.svelte      (one per user)
-├── Chat.svelte
 ├── Toolbar.svelte
 ├── OverlayMenu.svelte
 │   ├── NameList.svelte

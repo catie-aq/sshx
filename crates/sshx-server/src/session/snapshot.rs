@@ -8,11 +8,11 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use sshx_core::{
     proto::{SerializedSession, SerializedShell},
-    AllCounterValues, Did, Nid, Sid, Slid, Tid, Uid, Wid,
+    AllCounterValues, Nid, Sid, Uid, Wid,
 };
 
 use super::{Metadata, Session, State};
-use crate::web::protocol::{WsDrawing, WsNote, WsSlide, WsTextBlock, WsWidget, WsWinsize};
+use crate::web::protocol::{WsNote, WsWidget, WsWinsize};
 use sshx_core::proto::{server_update::ServerMessage, NewShell};
 
 /// Persist at most this many bytes of output in storage, per shell.
@@ -39,18 +39,18 @@ pub struct ShellSnapshot {
 }
 
 /// JSON-serializable full session snapshot for `.sshx/session.json`.
+///
+/// Snapshots written by older versions may carry fields for removed features
+/// (text blocks, drawings, slides) and widgets of removed kinds (file tree,
+/// file card, Claude feed). Unknown fields are ignored and unknown widgets are
+/// dropped, so those snapshots still restore.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct JsonSessionSnapshot {
     /// All notes.
     pub notes: HashMap<u32, WsNote>,
-    /// All text blocks.
-    pub text_blocks: HashMap<u32, WsTextBlock>,
-    /// All drawing strokes.
-    pub drawings: HashMap<u32, WsDrawing>,
-    /// All slides.
-    pub slides: HashMap<u32, WsSlide>,
     /// All widgets.
+    #[serde(deserialize_with = "deserialize_known_widgets")]
     pub widgets: HashMap<u32, WsWidget>,
     /// All shells with terminal data and position.
     pub shells: HashMap<u32, ShellSnapshot>,
@@ -58,6 +58,18 @@ pub struct JsonSessionSnapshot {
     pub shell_names: HashMap<u32, String>,
     /// Counter state for ID generation.
     pub counters: AllCounterValues,
+}
+
+/// Deserialize the widget map, skipping widgets whose kind no longer exists.
+fn deserialize_known_widgets<'de, D>(deserializer: D) -> Result<HashMap<u32, WsWidget>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = HashMap::<u32, serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(id, value)| Some((id, serde_json::from_value(value).ok()?)))
+        .collect())
 }
 
 impl Session {
@@ -205,27 +217,6 @@ impl Session {
             .map(|(k, v)| (k.0, v.clone()))
             .collect();
 
-        let text_blocks: HashMap<u32, WsTextBlock> = self
-            .text_blocks
-            .read()
-            .iter()
-            .map(|(k, v)| (k.0, v.clone()))
-            .collect();
-
-        let drawings: HashMap<u32, WsDrawing> = self
-            .drawings
-            .read()
-            .iter()
-            .map(|(k, v)| (k.0, v.clone()))
-            .collect();
-
-        let slides: HashMap<u32, WsSlide> = self
-            .slides
-            .read()
-            .iter()
-            .map(|(k, v)| (k.0, v.clone()))
-            .collect();
-
         let widgets: HashMap<u32, WsWidget> = self
             .widgets
             .read()
@@ -244,9 +235,6 @@ impl Session {
 
         JsonSessionSnapshot {
             notes,
-            text_blocks,
-            drawings,
-            slides,
             widgets,
             shells,
             shell_names,
@@ -254,7 +242,7 @@ impl Session {
         }
     }
 
-    /// Restore canvas state from a JSON snapshot (notes, text blocks, drawings, slides, widgets, shell names).
+    /// Restore canvas state from a JSON snapshot (notes, widgets, shell names).
     /// Shell terminal data is also restored so the CLI can re-populate shells.
     pub fn restore_from_json(&self, snap: &JsonSessionSnapshot) {
         use base64::prelude::{Engine as _, BASE64_STANDARD};
@@ -271,40 +259,6 @@ impl Session {
                 s.push((Nid(id), note.clone()));
             }
         });
-
-        // Restore text blocks.
-        {
-            let mut text_blocks = self.text_blocks.write();
-            for (&id, block) in &snap.text_blocks {
-                text_blocks.insert(Tid(id), block.clone());
-            }
-        }
-        self.text_blocks_source.send_modify(|s| {
-            for (&id, block) in &snap.text_blocks {
-                s.push((Tid(id), block.clone()));
-            }
-        });
-
-        // Restore drawings.
-        {
-            let mut drawings = self.drawings.write();
-            for (&id, drawing) in &snap.drawings {
-                drawings.insert(Did(id), drawing.clone());
-            }
-        }
-        self.drawings_source.send_modify(|s| {
-            for (&id, drawing) in &snap.drawings {
-                s.push((Did(id), drawing.clone()));
-            }
-        });
-
-        // Restore slides.
-        {
-            let mut slides = self.slides.write();
-            for (&id, slide) in &snap.slides {
-                slides.insert(Slid(id), slide.clone());
-            }
-        }
 
         // Restore all widgets, including IDE editor widgets (which will reappear
         // when loading a previous workspace snapshot).

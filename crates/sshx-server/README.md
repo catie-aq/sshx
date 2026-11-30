@@ -10,7 +10,7 @@
 3. Accepts gRPC connections from `sshx` CLI clients
 4. Accepts WebSocket connections from browsers at `/api/s/{name}`
 5. Forwards encrypted terminal data between CLI clients and browser subscribers
-6. Tracks user presence, cursors, and chat messages
+6. Tracks user presence, cursors, sticky notes and canvas widgets
 7. Optionally distributes sessions across multiple nodes via Redis
 
 ## Directory Structure
@@ -125,7 +125,6 @@ Users(Vec<(Uid, WsUser)>)       — full user list on join
 UserDiff(Uid, Option<WsUser>)   — user join/leave/change
 Shells(Vec<(Sid, WsWinsize)>)   — full shell list
 Chunks(Sid, u64, Vec<Bytes>)    — terminal output chunks
-Hear(Uid, String, String)       — chat message
 ShellLatency(u64)               — backend round-trip time
 Pong(u64)                       — echo of client's Ping
 Error(String)                   — application error
@@ -142,7 +141,6 @@ Close(Sid)                           — close a shell
 Move(Sid, WsWinsize)                 — move/resize a shell window
 Data(Sid, Bytes, u64)                — send input to a shell
 Subscribe(Sid, u64)                  — subscribe to shell output from offset
-Chat(String)                         — send a chat message
 Ping(u64)                            — latency measurement
 ```
 
@@ -156,7 +154,7 @@ Serialized with **CBOR-X** (binary, more compact than JSON).
 3. Optionally verify write password (bcrypt)
 4. Assign new `Uid`, send `Hello` + full state snapshot
 5. Start concurrent loops:
-   - Receive `WsClient` messages → process (Create, Close, Move, Data, Chat…)
+   - Receive `WsClient` messages → process (Create, Close, Move, Data, CreateNote…)
    - Receive `WsServer` broadcasts → forward to browser
    - Subscribe to shell output chunks on demand
 6. On disconnect: send `UserDiff(uid, None)` to remaining users

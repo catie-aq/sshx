@@ -13,6 +13,7 @@ async fn test_rpc() -> Result<()> {
     let mut client = server.grpc_client().await;
 
     let req = OpenRequest {
+        custom_name: None,
         origin: "sshx.io".into(),
         encrypted_zeros: Encrypt::new("").zeros().into(),
         name: String::new(),
@@ -35,15 +36,15 @@ async fn test_web_get() -> Result<()> {
     Ok(())
 }
 
-/// Verify that `{ requestContextSnapshot: true }` (the CBOR cbor-x sends) can
-/// be decoded as `WsClient::RequestContextSnapshot` by ciborium.
+/// Verify that `{ releaseEditLock: true }` (the CBOR cbor-x sends) can
+/// be decoded as `WsClient::ReleaseEditLock` by ciborium.
 ///
 /// This is a regression test: if deserialization fails, socket.rs propagates
 /// the error via `?` and closes the WebSocket, causing the "disconnect on
 /// Refresh" bug.
 #[test]
 fn test_cbor_unit_variant_from_map_true() {
-    // Simulate what cbor-x sends for `{ requestContextSnapshot: true }`:
+    // Simulate what cbor-x sends for `{ releaseEditLock: true }`:
     // a CBOR map with one key-value pair.
     fn encode_as_map(key: &str) -> Vec<u8> {
         let value = ciborium::Value::Map(vec![(
@@ -55,14 +56,14 @@ fn test_cbor_unit_variant_from_map_true() {
         buf
     }
 
-    let bytes = encode_as_map("requestContextSnapshot");
+    let bytes = encode_as_map("releaseEditLock");
     let result: Result<WsClient, _> = ciborium::de::from_reader(&*bytes);
     assert!(
         result.is_ok(),
-        "CBOR deserialization of {{requestContextSnapshot: true}} failed: {:?}",
+        "CBOR deserialization of {{releaseEditLock: true}} failed: {:?}",
         result.err()
     );
-    assert!(matches!(result.unwrap(), WsClient::RequestContextSnapshot));
+    assert!(matches!(result.unwrap(), WsClient::ReleaseEditLock));
 
     // Also test startScreenShare (same pattern, same potential bug).
     let bytes2 = encode_as_map("startScreenShare");

@@ -6,13 +6,13 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod analyze;
 pub mod controller;
 pub mod encrypt;
+pub mod images;
 pub mod ide;
 pub mod openvscode;
 pub mod runner;
 pub mod terminal;
 pub mod tunnel;
 pub mod update;
-pub mod workspace;
+pub mod upload;

@@ -12,7 +12,7 @@ The frontend is a real-time collaborative terminal viewer running entirely in th
 1. Connects to the server via WebSocket (CBOR-X binary protocol)
 2. Decrypts terminal output in-browser using the URL fragment as the encryption key
 3. Renders xterm.js terminal emulators on an infinite panning/zooming canvas
-4. Shows real-time cursors, chat, and user presence for all connected collaborators
+4. Shows real-time cursors, sticky notes, and user presence for all connected collaborators
 
 ## Directory Structure
 
@@ -48,7 +48,7 @@ src/
 The most important file in the frontend. It:
 - Owns the WebSocket connection (`srocket`)
 - Owns the `Encrypt` instance
-- Manages all session state: shells, users, chat, subscriptions
+- Manages all session state: shells, users, notes, widgets, subscriptions
 - Handles all incoming `WsServer` messages
 - Dispatches all outgoing `WsClient` messages
 - Renders the infinite canvas with drag/drop, pan, zoom
@@ -97,7 +97,7 @@ TypeScript types that exactly mirror `crates/sshx-server/src/web/protocol.rs`:
 ### `settings.ts` — User Preferences
 
 Backed by `svelte-persisted-store` (localStorage). Settings:
-- `name`: Display name for cursors/chat
+- `name`: Display name for cursors
 - `theme`: Terminal color theme key
 - `scrollback`: xterm.js scrollback buffer size
 

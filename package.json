@@ -32,8 +32,6 @@
     "cbor-x": "^1.6.4",
     "firacode": "^6.2.0",
     "fontfaceobserver": "^2.3.0",
-    "html2canvas": "^1.4.1",
-    "jspdf": "^4.2.1",
     "lodash-es": "^4.17.21",
     "marked": "^17.0.3",
     "monaco-editor": "^0.55.1",

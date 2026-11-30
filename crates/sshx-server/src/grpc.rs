@@ -21,7 +21,7 @@ use tracing::{error, info, warn};
 
 use crate::session::snapshot::JsonSessionSnapshot;
 use crate::session::{Metadata, Session};
-use crate::web::protocol::{WsClaudeEvent, WsIdeState, WsSourceFile, WsVideoStream};
+use crate::web::protocol::{WsIdeState, WsVideoStream};
 use crate::ServerState;
 
 /// Interval for synchronizing sequence numbers with the client.
@@ -119,17 +119,22 @@ impl SshxService for GrpcServer {
             Some(result) => result?,
             None => return Err(Status::invalid_argument("missing first message")),
         };
-        let (session_name, ide_available) = match first_update.client_message {
+        let (session_name, ide_available, uploads_available) = match first_update.client_message {
             Some(ClientMessage::Hello(hello)) => {
-                let parts: Vec<&str> = hello.splitn(3, ',').collect();
+                let parts: Vec<&str> = hello.split(',').collect();
                 if parts.len() < 2 {
                     return Err(Status::invalid_argument("missing name and token"));
                 }
                 let (name, token) = (parts[0], parts[1]);
                 validate_token(self.0.mac(), name, token)?;
-                // Optional third field: "ide" if the CLI has IDE support.
-                let ide_flag = parts.get(2).map(|s| *s == "ide").unwrap_or(false);
-                (name.to_string(), ide_flag)
+                // Optional capability flags after the token: "ide" if the CLI has
+                // IDE support, "upload" if it accepts files dropped in the browser.
+                let flags = &parts[2..];
+                (
+                    name.to_string(),
+                    flags.contains(&"ide"),
+                    flags.contains(&"upload"),
+                )
             }
             _ => return Err(Status::invalid_argument("invalid first message")),
         };
@@ -149,6 +154,9 @@ impl SshxService for GrpcServer {
         if ide_available {
             session.set_ide_available(true);
         }
+        // Not reset when the channel closes: the CLI reconnects periodically,
+        // and chunks sent in between wait in the update queue.
+        session.set_uploads_available(uploads_available);
 
         // We now spawn an asynchronous task that sends updates to the client. Note that
         // when this task finishes, the sender end is dropped, so the receiver is
@@ -234,7 +242,7 @@ async fn handle_streaming(
                 }
                 snapshot_sleep.as_mut().reset(time::Instant::now() + SNAPSHOT_INTERVAL);
             }
-            // Also send an immediate snapshot when metadata changes (drawings, notes, etc.).
+            // Also send an immediate snapshot when metadata changes (notes, widgets, etc.).
             _ = session.sync_now_wait() => {
                 let snap = session.json_snapshot();
                 match serde_json::to_vec(&snap) {
@@ -304,39 +312,6 @@ async fn handle_update(tx: &ServerTx, session: &Session, update: ClientUpdate) -
                 return send_err(tx, format!("close shell: {:?}", err)).await;
             }
         }
-        Some(ClientMessage::SourceMetadata(bytes)) => {
-            #[derive(serde::Deserialize)]
-            struct Payload {
-                root: Option<String>,
-                #[serde(default, rename = "rootPath")]
-                root_path: Option<String>,
-                files: Vec<WsSourceFile>,
-            }
-            match zstd::decode_all(&*bytes)
-                .map_err(|e| format!("zstd decode: {e}"))
-                .and_then(|raw| serde_json::from_slice::<Payload>(&raw)
-                    .map_err(|e| format!("json parse: {e}")))
-            {
-                Ok(p) => session.update_source_files(
-                    p.root.unwrap_or_default(),
-                    p.root_path.unwrap_or_default(),
-                    p.files,
-                ),
-                Err(e) => warn!("failed to decode source metadata: {e}"),
-            }
-        }
-        Some(ClientMessage::ClaudeEvent(bytes)) => {
-            match serde_json::from_slice::<WsClaudeEvent>(&bytes) {
-                Ok(event) => session.send_claude_event(event),
-                Err(e) => warn!("failed to decode claude event: {e}"),
-            }
-        }
-        Some(ClientMessage::WidgetNames(bytes)) => {
-            match serde_json::from_slice::<std::collections::HashMap<String, String>>(&bytes) {
-                Ok(names) => session.apply_widget_names(&names),
-                Err(e) => warn!("failed to decode widget names: {e}"),
-            }
-        }
         Some(ClientMessage::Pong(ts)) => {
             let latency = get_time_ms().saturating_sub(ts);
             session.send_latency_measurement(latency);
@@ -373,9 +348,8 @@ async fn handle_update(tx: &ServerTx, session: &Session, update: ClientUpdate) -
                 }
             }
         }
-        Some(ClientMessage::ContextSnapshot(bytes)) => {
-            let ansi = String::from_utf8_lossy(&bytes).into_owned();
-            session.deliver_context_snapshot(ansi);
+        Some(ClientMessage::FileUploadStatus(status)) => {
+            session.deliver_upload_status(status);
         }
         Some(ClientMessage::Error(err)) => {
             // TODO: Propagate these errors to listeners on the web interface?

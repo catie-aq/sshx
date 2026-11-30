@@ -9,7 +9,7 @@ This file helps Claude Code navigate and extend the sshx codebase effectively.
 Key capabilities:
 - End-to-end encryption (Argon2id + AES-128-CTR); server never sees plaintext
 - Real-time multi-user collaboration on an infinite canvas
-- Live cursors, chat, and window drag/resize
+- Live cursors, sticky notes, and window drag/resize
 - Predictive echo (Mosh-like latency hiding)
 - Optional Redis-backed distributed mesh for horizontal scaling
 
@@ -38,7 +38,7 @@ sshx/
 │   │   ├── toast.ts           # Toast notification helpers
 │   │   ├── typeahead.ts       # xterm.js typeahead addon
 │   │   ├── action/            # Svelte custom actions (slide, touchZoom)
-│   │   └── ui/                # All UI components (XTerm, Chat, Toolbar…)
+│   │   └── ui/                # All UI components (XTerm, Toolbar, StickyNote…)
 │   └── routes/                # SvelteKit pages (+page.svelte, s/[id]/…)
 ├── scripts/                   # Build helpers (release.sh)
 ├── static/                    # Static assets served by the server
@@ -77,7 +77,7 @@ sshx/
 │    - Session.svelte: main state machine                   │
 │    - xterm.js terminals on an infinite canvas             │
 │    - Client-side decryption (same key, URL fragment)      │
-│    - Real-time cursors, chat, resize/move                 │
+│    - Real-time cursors, notes, resize/move                │
 └────────────────────────────────────────────────────────────┘
 ```
 
@@ -124,13 +124,14 @@ WebSocket messages are serialized with **CBOR-X** (binary, compact). Close code 
 | `crates/sshx-server/src/grpc.rs` | `SshxService` implementation |
 | `crates/sshx/src/controller.rs` | gRPC client, reconnect logic, heartbeat |
 | `crates/sshx/src/runner.rs` | Terminal I/O streaming, rolling buffer |
+| `crates/sshx/src/upload.rs` | Reassembles uploaded files into `.sshx/uploads/` |
 
 ### Frontend UI
 | File | Role |
 |---|---|
 | `src/lib/Session.svelte` | **Main component**: canvas, state, all WS message handlers |
 | `src/lib/ui/XTerm.svelte` | xterm.js terminal widget |
-| `src/lib/ui/Chat.svelte` | Chat panel |
+| `src/lib/upload.ts` / `src/lib/ui/UploadPanel.svelte` | Drag-and-drop file upload to the host + progress panel |
 | `src/lib/ui/Toolbar.svelte` | Top menu bar |
 | `src/lib/ui/LiveCursor.svelte` | Real-time cursor per user |
 | `src/lib/ui/Settings.svelte` | User preference panel |
@@ -145,17 +146,17 @@ WebSocket messages are serialized with **CBOR-X** (binary, compact). Close code 
 ```
 Open(OpenRequest)                  → Creates session, returns session ID + HMAC token
 Channel(stream ClientUpdate)       → Bidirectional: terminal data, sizes, pong
-  ClientUpdate: chunks | newShell | closeShell | setWinsize | pong
-  ServerUpdate: chunks | newShell | closeShell | requestSync | ping
+  ClientUpdate: chunks | newShell | closeShell | setWinsize | pong | fileUploadStatus
+  ServerUpdate: chunks | newShell | closeShell | requestSync | ping | fileChunk
 Close(CloseRequest)                → Graceful shutdown
 ```
 
 ### WebSocket (Browser → Server) — CBOR-X binary
 ```
 Client → Server: Authenticate | SetName | SetCursor | SetFocus |
-                 Create | Close | Move | Data | Subscribe | Chat | Ping
+                 Create | Close | Move | Data | Subscribe | Ping | UploadChunk
 Server → Client: Hello | InvalidAuth | Users | UserDiff | Shells |
-                 Chunks | Hear | ShellLatency | Pong | Error
+                 Chunks | Hear | ShellLatency | Pong | Error | FileUploadStatus
 ```
 
 ---
@@ -174,6 +175,8 @@ Server → Client: Hello | InvalidAuth | Users | UserDiff | Shells |
 | Reconnect backoff | 2–60 seconds (exponential) | `crates/sshx/src/controller.rs` |
 | WS broadcast buffer | 64 messages | `crates/sshx-server/src/session/session.rs` |
 | Argon2 memory | 19×1024 KiB | `crates/sshx/src/encrypt.rs` |
+| Upload chunk / in-flight window | 256 KiB / 2 MiB (server max chunk 1 MiB) | `src/lib/upload.ts`, `socket.rs` |
+| Stalled upload cleanup (CLI) | 10 minutes | `crates/sshx/src/upload.rs` |
 
 ---
 
@@ -232,7 +235,7 @@ The sshx frontend is built around a dark, dense, functional aesthetic — closer
 
 - **Dark zinc palette** — `zinc-900` backgrounds, `zinc-800` panels, `zinc-700` borders, `zinc-300` text. Avoid pure black or pure white.
 - **Opacity as depth** — idle panels sit at `opacity-90`; focused/hovered panels go `opacity-100`. Gives the canvas a layered feel without heavy shadows.
-- **Rounded corners** — `rounded-lg` on all floating panels (terminals, file cards, file tree). `rounded-xl` for the global `.panel` utility class.
+- **Rounded corners** — `rounded-lg` on all floating panels (terminals, image and IDE widgets). `rounded-xl` for the global `.panel` utility class.
 - **`border border-zinc-700`** on every floating element — thin, subtle boundary that separates layers without shouting.
 
 ### Window chrome
@@ -252,20 +255,19 @@ All movable/floating elements share the same title-bar structure (mirroring macO
 - **Right slot** — symmetric `flex-1` spacer, optionally holds secondary info (file count, etc.).
 - The entire title bar is the drag handle (`on:mousedown → dispatch("startMove")`).
 
-This applies to: `XTerm.svelte`, `FileCard.svelte`, `FileTreePanel.svelte`.
+This applies to: `XTerm.svelte`, `ImageWidget.svelte`, `IdeEditorWidget.svelte`.
 Exception: `StickyNote.svelte` uses a colored post-it aesthetic by design.
 
 ### Fixed UI (HUD)
 
-Panels that are **not** on the canvas (chat, Claude activity) live in a single bottom-right column container, anchored `absolute bottom-4 right-4`:
+Panels that are **not** on the canvas (upload progress, network info, settings) are anchored to the viewport, outside the canvas transform:
 
-- **Chat** sits above, `flex-1 min-h-0` — expands to fill available space.
-- **Claude Activity** sits below, `flex-shrink-0` — fixed height with its own collapse button.
-- Container is `pointer-events-none`; each panel inside is `pointer-events-auto`.
-- Max height: `calc(100vh - 80px)` to stay clear of the toolbar.
+- Containers are `pointer-events-none`; each panel inside is `pointer-events-auto`.
+- Keep them clear of the toolbar (top) — the upload panel sits `absolute bottom-4 left-4`.
 
 ### Canvas interaction
 
+- **Left-drag on the empty canvas** (mouse) or **middle-drag anywhere** = pan. Left-drags that start on a terminal, note or widget never pan (`#leftDragBlocked` in `touchZoom.ts`). use-gesture's `touch: true` is only set on touch-only devices (`hasFinePointer()`): on a touchscreen laptop it would make the mouse ignored entirely.
 - **Ctrl/Meta + scroll** = zoom (fast: ~44% per mouse-wheel notch, smooth on trackpad).
 - **Scroll** = pan vertically; **Shift + scroll** = pan horizontally (non-macOS).
 - **Alt + scroll** = zoom (same path as ctrl).
@@ -282,7 +284,7 @@ Panels that are **not** on the canvas (chat, Claude activity) live in a single b
 - Panels are **small and dense** — pack information, avoid padding waste.
 - Avoid decorative icons; prefer text labels or simple SVG primitives.
 - Animations: `transition-opacity duration-200` for show/hide; no bouncy or playful effects.
-- Error/status colors: `emerald-400` (ok), `red-400` (error), `indigo-400` (AI/Claude actions), `yellow-300` (tools/directories).
+- Error/status colors: `emerald-400` (ok), `red-400` (error), `indigo-400` (active/selected), `yellow-300` (warnings).
 
 ---
 
@@ -297,17 +299,26 @@ Panels that are **not** on the canvas (chat, Claude activity) live in a single b
 
 ---
 
-## Claude Activity Feed — Implementation Notes
+## Removed Features
 
-The activity feed pipelines Claude Code JSONL transcripts to the browser in real time.
+Slides, freehand drawing, text blocks (and the selection / undo / copy-paste that came with the old "edition mode"), chat, the Claude Code activity feed, the App overlay widget with its React / Next.js observability scripts (`sshx-overlay.js`, `sshx-connect.js`, component highlight), and the canvas workspace (file tree, FileCards, library cards, `sshx analyze`) were removed. The toolbar's note button (`N`) replaces edition mode; code browsing goes through the embedded VS Code (`sshx --ide`).
 
-**Path encoding**: Claude Code stores transcripts under `~/.claude/projects/<encoded-cwd>/`, where the CWD is encoded by replacing `/` with `-` — including the leading slash, so paths always start with `-` (e.g. `-home-user-repos-sshx`). Do **not** strip the leading dash.
+- **Wire compatibility**: removed gRPC fields are `reserved` in `sshx.proto`, so an old CLI's extra messages decode as empty heartbeats. `sshx --no-workspace` / `--no-claude-tracking` are hidden no-ops so existing scripts keep working.
+- **Old `.sshx/session.json`**: `JsonSessionSnapshot` ignores the old `textBlocks` / `drawings` / `slides` fields and drops widgets of removed kinds (`deserialize_known_widgets` in `snapshot.rs`), so notes, images and IDE widgets still restore.
+- **Offscreen browser is disabled, not deleted**: it is outside the current feature set. `sshx --with-browser` / `--browser-bin` are hidden and ignored with a warning (`WITH_BROWSER_ENABLED = false` in `crates/sshx/src/main.rs`); `sshx-browser`, `sshx-media` and the server-side video relay are kept.
+- **Screen sharing is hidden, not deleted**: the toolbar button is behind `SCREEN_SHARE_ENABLED = false` in `Toolbar.svelte`; the WebRTC code in `Session.svelte`, `ScreenShareWidget.svelte`, the server relay and `sshx-media` / `sshx-browser` are kept.
 
-**Retry loop**: `run_claude_tracker` (`workspace.rs`) loops forever — retries every 5 s when no transcript exists, and re-discovers after `tail_transcript` returns. This handles the case where sshx starts before Claude.
+---
 
-**History replay on connect**: `tail_transcript` reads and sends the last 200 lines of an existing transcript before entering tail mode, so the browser sees current-session history immediately.
+## File Upload (drag-and-drop) — Implementation Notes
 
-**Server-side ring buffer**: `Session::claude_events` (`session.rs`) holds the last 200 `WsClaudeEvent` items. `socket.rs` replays them during the initial WebSocket handshake so reconnecting browsers see recent history without a new CLI connection.
+Files dropped on the page are saved **on the host running the CLI**, not on the server.
+
+- **Flow**: `upload.ts` reads the file in 256 KiB chunks, encrypts each with the session key (stream `0x300000000`, offset `encBase + pos`, `encBase` random 62-bit per upload) and sends `WsClient::UploadChunk`. `socket.rs` checks write permission and relays it unchanged as gRPC `FileChunk`; `upload.rs` decrypts, writes `.sshx/uploads/.partial/<id>`, then renames to `.sshx/uploads/<name>` (`name-1.ext`… if taken) and answers `FileUploadStatus` after every chunk. The server broadcasts it as `WsServer::FileUploadStatus`; only the browser that owns the random upload ID reacts.
+- **Flow control**: the browser keeps at most 2 MiB unacknowledged per upload, so uploads don't delay terminal input sharing the same gRPC stream. No ack for 60 s → the upload fails.
+- **Capability flag**: the CLI hello is `name,token[,ide],upload`. Without `upload` (older CLI) the server refuses chunks immediately instead of sending messages the CLI cannot decode. The flag is not reset when the channel closes (the CLI reconnects every 60 s).
+- **Drop targets** (`Session.svelte`): terminal → upload, then the shell-quoted path is pasted via `XTerm.paste()` (bracketed paste aware); canvas → images use the existing image route (`/api/s/{name}/upload`, 2 MB limit, falls back to host upload on 413), other files go to the host. Folders are refused (no recursive upload). Pasting non-image files does the same, into the focused terminal.
+- Without session persistence (`session_dir = None`, tests), files go to `$TMPDIR/sshx-uploads-<session>/`.
 
 ---
 

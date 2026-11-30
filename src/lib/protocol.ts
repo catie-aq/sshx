@@ -3,69 +3,10 @@ type Uid = number; // u32
 type Nid = number; // u32
 type Wid = number; // u32
 type Vid = number; // u32
-type Tid = number; // u32
-type Did = number; // u32 - drawing ID
-type Slid = number; // u32 - slide ID
-
-/** Source file metadata, see WsSourceFile in the Rust server. */
-export type WsSourceFile = {
-  path: string;
-  kind: string;
-  localImports: string[];
-  libraries: string[];
-  exports: string[];
-  importedBy: string[];
-  description: string;
-  lineCount: number;
-  lastModified: string;
-  /** First 6144 chars of the file, for the FileCard code preview. */
-  content: string;
-  /** URL/path of an illustration image attached to this file card. */
-  imagePath: string;
-  /** Last known widget width in pixels (0 = use default). */
-  widgetW: number;
-  /** Last known widget height in pixels (0 = use default). */
-  widgetH: number;
-};
-
-/** Partial metadata update for a source file, see WsFileMetadataUpdate in Rust. */
-export type WsFileMetadataUpdate = {
-  imagePath?: string;
-  description?: string;
-  widgetW?: number;
-  widgetH?: number;
-  /** User-defined filename to save the image as on the CLI (triggers byte push). */
-  imageName?: string;
-  /** Previous filename on the CLI, sent on rename so the old file gets deleted. */
-  oldImageName?: string;
-};
-
-/** A real-time event from a Claude Code session. */
-export type WsClaudeEvent = {
-  kind: "tool_use" | "tool_result" | "user_message" | "assistant_message" | "transcript" | "claude_pid" | "session_end";
-  tool: string | null;
-  content: string;
-  timestamp: string;
-  sessionId: string;
-  /** Input token count (present on tool_use and assistant_message events). */
-  inputTokens?: number;
-  /** Output token count (present on tool_use and assistant_message events). */
-  outputTokens?: number;
-  /** Cache-read token count (prompt-cache hit tokens). */
-  cacheReadTokens?: number;
-  /** Cache-creation token count (tokens written into the prompt cache). */
-  cacheCreationTokens?: number;
-  /** UNIX timestamp (seconds) of the transcript file — only on synthetic "transcript" events. */
-  fileMtime?: number;
-};
 
 /** The kind/content of a canvas widget. */
 export type WsWidgetKind =
-  | { type: "fileTree"; root: string }
-  | { type: "fileCard"; path: string }
-  | { type: "claudeFeed"; instanceId: string }
   | { type: "image"; url: string; alt: string }
-  | { type: "appOverlay"; url: string; allowOpenFile: boolean; allowOpenClaude: boolean }
   | { type: "ideEditor"; workspaceLabel: string; ideId: number };
 
 /** A generic canvas widget. */
@@ -121,39 +62,6 @@ export type WsNote = {
   font: string;
 };
 
-/** A text block on the canvas (FigJam-style rich text). */
-export type WsTextBlock = {
-  x: number;
-  y: number;
-  content: string;
-  fontSize: string;
-  color: string;
-  align: string;
-  /** Font family ID (e.g. "inter", "caveat"). Empty = default. */
-  font: string;
-};
-
-/** A freehand drawing stroke on the canvas (pencil or highlighter). */
-export type WsDrawing = {
-  tool: "pencil" | "highlighter";
-  /** Flat array: [x0, y0, x1, y1, ...] in canvas coordinates. */
-  points: number[];
-  color: string;
-  width: number;
-  opacity: number;
-};
-
-/** A slide region for slideshow mode. */
-export type WsSlide = {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  /** Display order (1-based). */
-  order: number;
-  label: string;
-};
-
 /** IDE editor state for a single user (open files, cursors, selections). */
 export type WsIdeState = {
   openFiles: string[];
@@ -205,15 +113,11 @@ export type WsServer = {
   userDiff?: [Uid, WsUser | null];
   shells?: [Sid, WsWinsize][];
   chunks?: [Sid, number, Uint8Array[]];
-  hear?: [Uid, string, string];
   shellLatency?: number | bigint;
   pong?: number | bigint;
   error?: string;
   notes?: [Nid, WsNote][];
   noteDiff?: [Nid, WsNote | null];
-  /** [workspaceRootName, workspaceRootPath, files[]] */
-  sourceFiles?: [string, string, WsSourceFile[]];
-  claudeEvent?: WsClaudeEvent;
   widgets?: [Wid, WsWidget][];
   widgetDiff?: [Wid, WsWidget | null];
   /** Snapshot of all shell names on connect. */
@@ -234,22 +138,8 @@ export type WsServer = {
   browserControlStatus?: [Vid, Uid | null];
   /** ICE server configuration for WebRTC (STUN/TURN). Sent once after Hello. */
   iceServers?: WsIceServer[];
-  /** Broadcast a component-highlight to all connected overlay clients. */
-  highlightComponent?: string;
   /** A raw VP8 video frame from a browser stream. [vid, timestamp_us, data, is_keyframe] */
   browserFrame?: [Vid, bigint, Uint8Array, boolean];
-  /** Snapshot of all text blocks on connect. */
-  textBlocks?: [Tid, WsTextBlock][];
-  /** A single text block was created, updated, or deleted (null = deleted). */
-  textBlockDiff?: [Tid, WsTextBlock | null];
-  /** Snapshot of all drawings on connect. */
-  drawings?: [Did, WsDrawing][];
-  /** A single drawing was created or deleted (null = deleted). */
-  drawingDiff?: [Did, WsDrawing | null];
-  /** Snapshot of all slides on connect. */
-  slides?: [Slid, WsSlide][];
-  /** A single slide was created, updated, or deleted (null = deleted). */
-  slideDiff?: [Slid, WsSlide | null];
   /** Whether the CLI client has IDE (OpenVSCode Server) support available. */
   ideAvailable?: boolean;
   /** Snapshot of all IDE states on connect (keyed by Wid). */
@@ -258,8 +148,8 @@ export type WsServer = {
   ideStateDiff?: [Wid, WsIdeState | null];
   /** Current edit lock state. */
   editLock?: WsEditLock;
-  /** Raw ANSI output from the CLI's /context command (for the Context tab). */
-  contextSnapshot?: string;
+  /** Progress of a file upload: [id, bytesSaved, pathOnceDone, error]. */
+  fileUploadStatus?: [number, number | bigint, string, string];
 };
 
 /** Client message type, see the Rust version. */
@@ -273,26 +163,17 @@ export type WsClient = {
   move?: [Sid, WsWinsize | null];
   data?: [Sid, Uint8Array, bigint];
   subscribe?: [Sid, number];
-  chat?: string;
   ping?: bigint;
   createNote?: [number, number];
   updateNote?: [Nid, WsNote];
   deleteNote?: Nid;
-  openFileTree?: [number, number, string];
-  openFileCard?: [number, number, string];
   moveWidget?: [Wid, number, number];
   resizeWidget?: [Wid, number, number];
   closeWidget?: Wid;
   /** Toggle the collapsed state of a widget. */
   setWidgetCollapsed?: [Wid, boolean];
-  /** Request AI descriptions for the listed file paths (empty = all undescribed). */
-  describeFiles?: string[];
-  /** Update metadata for a source file (image, description, widget size). */
-  updateFileMetadata?: [string, WsFileMetadataUpdate];
   /** Set a human-readable name for a shell window. */
   setShellName?: [Sid, string];
-  /** Open a Claude activity feed widget at canvas position (x, y) for the given Claude session ID. */
-  openClaudeFeed?: [number, number, string];
   /** Set a user-defined name for a canvas widget. */
   setWidgetName?: [Wid, string];
   /** Begin sharing the current user's screen. */
@@ -325,30 +206,6 @@ export type WsClient = {
   createImageWidget?: [number, number, string, string, string | null];
   /** Push an ImageWidget's image to the CLI with a given filename. [wid, newName, oldName] */
   pushImageWidget?: [Wid, string, string];
-  /** Request all connected overlay clients to flash a component by name. */
-  highlightComponent?: string;
-  /** Open the app overlay widget at canvas position (x, y). */
-  openAppOverlay?: [number, number];
-  /** Update the app overlay widget settings. [wid, url, allowOpenFile, allowOpenClaude] */
-  updateAppOverlay?: [Wid, string, boolean, boolean];
-  /** Create a new text block at canvas position (x, y). */
-  createTextBlock?: [number, number];
-  /** Replace all fields of an existing text block. */
-  updateTextBlock?: [Tid, WsTextBlock];
-  /** Delete a text block by ID. */
-  deleteTextBlock?: Tid;
-  /** Create a drawing stroke on the canvas. */
-  createDrawing?: WsDrawing;
-  /** Delete a drawing stroke by ID. */
-  deleteDrawing?: Did;
-  /** Create a new slide region. */
-  createSlide?: WsSlide;
-  /** Update an existing slide. */
-  updateSlide?: [Slid, WsSlide];
-  /** Delete a slide by ID. */
-  deleteSlide?: Slid;
-  /** Reorder slides: [slid, newOrder][] */
-  reorderSlides?: [Slid, number][];
   /** Open an IDE editor widget at canvas position (x, y) with workspace label. */
   openIdeEditor?: [number, number, string];
   /** Report local IDE editor state, scoped by widget ID. */
@@ -357,13 +214,28 @@ export type WsClient = {
   requestEditLock?: string;
   /** Explicitly release the edit lock. */
   releaseEditLock?: true;
-  /** Request the CLI to capture and return the current context window summary. */
-  requestContextSnapshot?: true;
+  /** One chunk of a file dropped onto the canvas, saved by the CLI on the host. */
+  uploadChunk?: WsUploadChunk;
+};
+
+/** A chunk of an uploaded file, see WsUploadChunk in the Rust server. */
+export type WsUploadChunk = {
+  /** Random upload ID. */
+  id: number;
+  name: string;
+  /** Total file size in bytes. */
+  size: number;
+  /** Byte position of this chunk. */
+  pos: number;
+  /** Encryption offset base: data is encrypted at offset `encBase + pos`. */
+  encBase: bigint;
+  /** Encrypted bytes. */
+  data: Uint8Array;
 };
 
 /** An item in the command-palette search list. */
 export type SearchItem = {
-  type: "terminal" | "fileCard" | "fileTree";
+  type: "terminal";
   id: number;
   label: string;
   sublabel: string;

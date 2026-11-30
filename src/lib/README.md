@@ -44,7 +44,6 @@ export let userId: Uid | null;    // Assigned by server after auth
 | `srocket` | `Srocket` | WebSocket connection |
 | `shells` | `Map<Sid, WsWinsize>` | Active terminal windows and their positions |
 | `users` | `Map<Uid, WsUser>` | Connected users (name, cursor, focus) |
-| `chatMessages` | `ChatMessage[]` | Chat history |
 | `writers` | `Map<Sid, WriteFn>` | Functions to write data into each XTerm |
 | `subscriptions` | `Set<Sid>` | Which shells have been subscribed to |
 | `chunknums` | `Map<Sid, number>` | Last received chunk index per shell |
@@ -76,7 +75,6 @@ export let userId: Uid | null;    // Assigned by server after auth
 | `UserDiff` | Add/update/remove one user |
 | `Shells` | Replace full shell map, subscribe to new ones |
 | `Chunks` | Decrypt output, write to correct XTerm |
-| `Hear` | Append to chat history |
 | `ShellLatency` | Record latency sample |
 | `Pong` | Record ping latency |
 | `Error` | Show error toast |
@@ -92,7 +90,6 @@ export let userId: Uid | null;    // Assigned by server after auth
 | `Subscribe` | New shell appears, request its output |
 | `SetCursor` | Mouse moves (debounced) |
 | `SetFocus` | User clicks on a terminal |
-| `Chat` | User submits a chat message |
 | `Ping` | Every few seconds for latency measurement |
 
 ### Canvas Interaction
@@ -210,7 +207,7 @@ Svelte action that handles pinch-to-zoom and two-finger pan gestures on the canv
 
 ## `action/slide.ts`
 
-Svelte action for a slide-in/out CSS transition, used for panels (chat, settings).
+Svelte action for a slide-in/out CSS transition, used to place canvas elements.
 
 ---
 

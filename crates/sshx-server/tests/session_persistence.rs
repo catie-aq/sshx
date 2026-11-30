@@ -5,16 +5,14 @@ use sshx::encrypt::Encrypt;
 use sshx_core::proto::*;
 use sshx_server::{
     session::snapshot::JsonSessionSnapshot,
-    web::protocol::{
-        WsClient, WsDrawing, WsNote, WsSlide, WsTextBlock, WsWidget, WsWidgetKind,
-    },
+    web::protocol::{WsClient, WsNote, WsWidget, WsWidgetKind},
 };
 
 use crate::common::*;
 
 pub mod common;
 
-/// Test that a session with notes, text blocks, drawings, slides, and widgets
+/// Test that a session with notes, widgets and shell names
 /// can be serialized to a JSON snapshot and restored on a new session.
 #[tokio::test]
 async fn test_json_snapshot_roundtrip() -> Result<()> {
@@ -25,6 +23,7 @@ async fn test_json_snapshot_roundtrip() -> Result<()> {
     let mut grpc = server.grpc_client().await;
     let resp = grpc
         .open(OpenRequest {
+            custom_name: None,
             origin: server.endpoint(),
             encrypted_zeros: encrypt.zeros().into(),
             name: "persistence-test".into(),
@@ -51,49 +50,6 @@ async fn test_json_snapshot_roundtrip() -> Result<()> {
             w: 300,
             h: 250,
             font: "caveat".into(),
-        },
-    )?;
-
-    // Add a text block.
-    let tid = session.counter().next_tid();
-    session.add_text_block(tid, 400, 500)?;
-    session.update_text_block(
-        tid,
-        WsTextBlock {
-            x: 400,
-            y: 500,
-            content: "<p>Rich text block content</p>".into(),
-            font_size: "lg".into(),
-            color: "#ff0000".into(),
-            align: "center".into(),
-            font: "merriweather".into(),
-        },
-    )?;
-
-    // Add a drawing.
-    let did = session.counter().next_did();
-    session.add_drawing(
-        did,
-        WsDrawing {
-            tool: "pencil".into(),
-            points: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
-            color: "#000000".into(),
-            width: 2.0,
-            opacity: 1.0,
-        },
-    )?;
-
-    // Add a slide.
-    let slid = session.counter().next_slid();
-    session.add_slide(
-        slid,
-        WsSlide {
-            x: 0,
-            y: 0,
-            w: 1920,
-            h: 1080,
-            order: 1,
-            label: "Intro Slide".into(),
         },
     )?;
 
@@ -129,21 +85,6 @@ async fn test_json_snapshot_roundtrip() -> Result<()> {
     assert_eq!(snap.notes[&nid.0].color, "pink");
     assert_eq!(snap.notes[&nid.0].font, "caveat");
 
-    assert!(snap.text_blocks.contains_key(&tid.0));
-    assert_eq!(
-        snap.text_blocks[&tid.0].content,
-        "<p>Rich text block content</p>"
-    );
-    assert_eq!(snap.text_blocks[&tid.0].font, "merriweather");
-
-    assert!(snap.drawings.contains_key(&did.0));
-    assert_eq!(snap.drawings[&did.0].tool, "pencil");
-    assert_eq!(snap.drawings[&did.0].points.len(), 6);
-
-    assert!(snap.slides.contains_key(&slid.0));
-    assert_eq!(snap.slides[&slid.0].label, "Intro Slide");
-    assert_eq!(snap.slides[&slid.0].w, 1920);
-
     assert!(snap.widgets.contains_key(&wid.0));
     assert!(snap.shell_names.contains_key(&sid.0));
     assert_eq!(snap.shell_names[&sid.0], "main-terminal");
@@ -152,9 +93,6 @@ async fn test_json_snapshot_roundtrip() -> Result<()> {
     let json_bytes = serde_json::to_vec(&snap)?;
     let restored_snap: JsonSessionSnapshot = serde_json::from_slice(&json_bytes)?;
     assert_eq!(restored_snap.notes.len(), snap.notes.len());
-    assert_eq!(restored_snap.text_blocks.len(), snap.text_blocks.len());
-    assert_eq!(restored_snap.drawings.len(), snap.drawings.len());
-    assert_eq!(restored_snap.slides.len(), snap.slides.len());
     assert_eq!(restored_snap.widgets.len(), snap.widgets.len());
     assert_eq!(restored_snap.shell_names.len(), snap.shell_names.len());
 
@@ -184,50 +122,8 @@ async fn test_restore_from_json_snapshot() -> Result<()> {
         },
     );
 
-    let mut text_blocks = HashMap::new();
-    text_blocks.insert(
-        1,
-        WsTextBlock {
-            x: 300,
-            y: 400,
-            content: "<p>Restored text</p>".into(),
-            font_size: "md".into(),
-            color: "#ffffff".into(),
-            align: "left".into(),
-            font: "".into(),
-        },
-    );
-
-    let mut drawings = HashMap::new();
-    drawings.insert(
-        1,
-        WsDrawing {
-            tool: "highlighter".into(),
-            points: vec![5.0, 10.0, 15.0, 20.0],
-            color: "#ffaa00".into(),
-            width: 24.0,
-            opacity: 0.35,
-        },
-    );
-
-    let mut slides = HashMap::new();
-    slides.insert(
-        1,
-        WsSlide {
-            x: 0,
-            y: 0,
-            w: 1280,
-            h: 720,
-            order: 1,
-            label: "Slide 1".into(),
-        },
-    );
-
     let snap = JsonSessionSnapshot {
         notes,
-        text_blocks,
-        drawings,
-        slides,
         widgets: HashMap::new(),
         shells: HashMap::new(),
         shell_names: HashMap::new(),
@@ -237,9 +133,6 @@ async fn test_restore_from_json_snapshot() -> Result<()> {
             next_nid: 10,
             next_wid: 8,
             next_vid: 2,
-            next_tid: 7,
-            next_did: 4,
-            next_slid: 6,
         },
     };
 
@@ -249,6 +142,7 @@ async fn test_restore_from_json_snapshot() -> Result<()> {
     let mut grpc = server.grpc_client().await;
     let resp = grpc
         .open(OpenRequest {
+            custom_name: None,
             origin: server.endpoint(),
             encrypted_zeros: encrypt.zeros().into(),
             name: "restore-test".into(),
@@ -274,23 +168,6 @@ async fn test_restore_from_json_snapshot() -> Result<()> {
     assert_eq!(notes[0].1.color, "blue");
     assert!(notes[0].1.pinned);
 
-    // Verify text blocks.
-    let text_blocks = session.list_text_blocks();
-    assert_eq!(text_blocks.len(), 1);
-    assert_eq!(text_blocks[0].1.content, "<p>Restored text</p>");
-
-    // Verify drawings.
-    let drawings = session.list_drawings();
-    assert_eq!(drawings.len(), 1);
-    assert_eq!(drawings[0].1.tool, "highlighter");
-    assert_eq!(drawings[0].1.points.len(), 4);
-
-    // Verify slides.
-    let slides = session.list_slides();
-    assert_eq!(slides.len(), 1);
-    assert_eq!(slides[0].1.label, "Slide 1");
-    assert_eq!(slides[0].1.w, 1280);
-
     // Verify counters were restored (next IDs should be high enough to avoid conflicts).
     let next_nid = session.counter().next_nid();
     assert!(next_nid.0 >= 10, "next_nid should be >= 10, got {}", next_nid.0);
@@ -308,7 +185,7 @@ async fn test_e2e_session_persistence() -> Result<()> {
 
     // 1. Create a session with a Controller (simulating the CLI).
     let mut controller =
-        Controller::new(&server.endpoint(), "persistence-user", Runner::Echo, false, None, None, None).await?;
+        Controller::new(&server.endpoint(), "persistence-user", Runner::Echo, false, None, None, None, None).await?;
     let name = controller.name().to_owned();
     let key = controller.encryption_key().to_owned();
     tokio::spawn(async move { controller.run().await });
@@ -358,63 +235,11 @@ async fn test_e2e_session_persistence() -> Result<()> {
     .await;
     ws.flush().await;
 
-    // Create a text block.
-    ws.send(WsClient::CreateTextBlock(500, 600)).await;
-    ws.flush().await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    // Get the text block ID from the session.
-    let tb_list = session_ref.list_text_blocks();
-    assert!(!tb_list.is_empty(), "text block should have been created");
-    let tb_id = tb_list[0].0;
-
-    // Update the text block.
-    ws.send(WsClient::UpdateTextBlock(
-        tb_id,
-        WsTextBlock {
-            x: 500,
-            y: 600,
-            content: "<p>E2E Text Block</p>".into(),
-            font_size: "xl".into(),
-            color: "#00ff00".into(),
-            align: "right".into(),
-            font: "space-mono".into(),
-        },
-    ))
-    .await;
-    ws.flush().await;
-
-    // Create a drawing.
-    ws.send(WsClient::CreateDrawing(WsDrawing {
-        tool: "pencil".into(),
-        points: vec![1.0, 2.0, 3.0, 4.0],
-        color: "#ff0000".into(),
-        width: 2.0,
-        opacity: 1.0,
-    }))
-    .await;
-    ws.flush().await;
-
-    // Create a slide.
-    ws.send(WsClient::CreateSlide(WsSlide {
-        x: 0,
-        y: 0,
-        w: 1920,
-        h: 1080,
-        order: 1,
-        label: "E2E Slide".into(),
-    }))
-    .await;
-    ws.flush().await;
-
     // Wait for the server to process all messages.
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let notes = session_ref.list_notes();
-        let tbs = session_ref.list_text_blocks();
-        let has_note_text = notes.iter().any(|(_, n)| !n.text.is_empty());
-        let has_tb_text = tbs.iter().any(|(_, t)| !t.content.is_empty());
-        if has_note_text && has_tb_text {
+        if notes.iter().any(|(_, n)| !n.text.is_empty()) {
             break;
         }
     }
@@ -425,12 +250,6 @@ async fn test_e2e_session_persistence() -> Result<()> {
 
     // Verify the snapshot has all the objects we created.
     assert!(!snap.notes.is_empty(), "snapshot should have notes");
-    assert!(
-        !snap.text_blocks.is_empty(),
-        "snapshot should have text blocks"
-    );
-    assert!(!snap.drawings.is_empty(), "snapshot should have drawings");
-    assert!(!snap.slides.is_empty(), "snapshot should have slides");
     assert!(!snap.shells.is_empty(), "snapshot should have shells");
 
     // Check that at least one note has the expected content.
@@ -441,26 +260,6 @@ async fn test_e2e_session_persistence() -> Result<()> {
         "should have a note with expected content"
     );
 
-    // Check that at least one text block has the expected content.
-    assert!(
-        snap.text_blocks
-            .values()
-            .any(|t| t.content == "<p>E2E Text Block</p>" && t.font == "space-mono"),
-        "should have a text block with expected content"
-    );
-
-    // Check drawing.
-    assert!(
-        snap.drawings.values().any(|d| d.tool == "pencil"),
-        "should have a pencil drawing"
-    );
-
-    // Check slide.
-    assert!(
-        snap.slides.values().any(|s| s.label == "E2E Slide"),
-        "should have a slide with expected label"
-    );
-
     // 4. Serialize the snapshot and create a new session with it.
     let snapshot_json = serde_json::to_vec(&snap)?;
 
@@ -468,6 +267,7 @@ async fn test_e2e_session_persistence() -> Result<()> {
     let mut grpc = server.grpc_client().await;
     let resp2 = grpc
         .open(OpenRequest {
+            custom_name: None,
             origin: server.endpoint(),
             encrypted_zeros: encrypt2.zeros().into(),
             name: "restored-e2e".into(),
@@ -495,33 +295,6 @@ async fn test_e2e_session_persistence() -> Result<()> {
         "restored session should have the note with expected content"
     );
 
-    let restored_text_blocks = session2.list_text_blocks();
-    assert_eq!(
-        restored_text_blocks.len(),
-        snap.text_blocks.len(),
-        "restored text blocks count should match"
-    );
-    assert!(
-        restored_text_blocks
-            .iter()
-            .any(|(_, t)| t.content == "<p>E2E Text Block</p>"),
-        "restored session should have the text block with expected content"
-    );
-
-    let restored_drawings = session2.list_drawings();
-    assert_eq!(
-        restored_drawings.len(),
-        snap.drawings.len(),
-        "restored drawings count should match"
-    );
-
-    let restored_slides = session2.list_slides();
-    assert_eq!(
-        restored_slides.len(),
-        snap.slides.len(),
-        "restored slides count should match"
-    );
-
     // 6. Connect a WebSocket client to the restored session and verify via WS.
     let mut ws2 =
         ClientSocket::connect(&server.ws_endpoint(&name2), "newrestorekey14", None).await?;
@@ -531,5 +304,43 @@ async fn test_e2e_session_persistence() -> Result<()> {
         "should get a valid user ID on restored session"
     );
 
+    Ok(())
+}
+
+/// Snapshots written before slides, drawings, text blocks and the canvas
+/// workspace were removed must still restore: their extra fields are ignored
+/// and widgets of removed kinds are dropped, keeping everything else.
+#[test]
+fn test_legacy_snapshot_still_parses() -> Result<()> {
+    let legacy = serde_json::json!({
+        "notes": {
+            "1": { "x": 1, "y": 2, "text": "<p>kept</p>", "color": "yellow",
+                   "pinned": false, "w": 0, "h": 0, "font": "" }
+        },
+        "textBlocks": { "1": { "x": 0, "y": 0, "content": "", "fontSize": "md",
+                               "color": "#fff", "align": "left", "font": "" } },
+        "drawings": { "1": { "tool": "pencil", "points": [1, 2], "color": "#fff",
+                             "width": 2, "opacity": 1 } },
+        "slides": { "1": { "x": 0, "y": 0, "w": 10, "h": 10, "order": 1, "label": "" } },
+        "widgets": {
+            "1": { "x": 0, "y": 0, "w": 400, "h": 300, "collapsed": false,
+                   "kind": { "type": "image", "url": "/uploads/a.png", "alt": "a" } },
+            "2": { "x": 0, "y": 0, "w": 250, "h": 400, "collapsed": false,
+                   "kind": { "type": "fileTree", "root": "repo" } },
+            "3": { "x": 0, "y": 0, "w": 320, "h": 400, "collapsed": false,
+                   "kind": { "type": "claudeFeed", "instanceId": "abc" } }
+        },
+        "shells": {},
+        "shellNames": { "4": "main" },
+        "counters": { "nextSid": 5, "nextUid": 3, "nextNid": 2, "nextWid": 4,
+                      "nextVid": 1, "nextTid": 2, "nextDid": 2, "nextSlid": 2 }
+    });
+
+    let snap: JsonSessionSnapshot = serde_json::from_value(legacy)?;
+    assert_eq!(snap.notes.len(), 1);
+    assert_eq!(snap.widgets.len(), 1, "only the image widget survives");
+    assert!(matches!(snap.widgets[&1].kind, WsWidgetKind::Image { .. }));
+    assert_eq!(snap.shell_names[&4], "main");
+    assert_eq!(snap.counters.next_wid, 4);
     Ok(())
 }

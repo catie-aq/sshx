@@ -9,7 +9,7 @@ use axum::extract::{
 use axum::response::IntoResponse;
 use bytes::Bytes;
 use futures_util::SinkExt;
-use sshx_core::proto::{server_update::ServerMessage, ImageFile, NewShell, SetWidgetNameRequest, TerminalInput, TerminalSize};
+use sshx_core::proto::{server_update::ServerMessage, FileChunk, ImageFile, NewShell, TerminalInput, TerminalSize};
 use sshx_core::{Sid, Vid};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
@@ -135,18 +135,9 @@ async fn handle_socket(socket: &mut WebSocket, session: Arc<Session>, ice_server
     let mut broadcast_stream = session.subscribe_broadcast();
     send(socket, WsServer::Users(session.list_users())).await?;
     send(socket, WsServer::Notes(session.list_notes())).await?;
-    send(socket, WsServer::TextBlocks(session.list_text_blocks())).await?;
-    send(socket, WsServer::Drawings(session.list_drawings())).await?;
-    send(socket, WsServer::Slides(session.list_slides())).await?;
-    let (sf_root, sf_root_path, sf_files) = session.list_source_files();
-    send(socket, WsServer::SourceFiles(sf_root, sf_root_path, sf_files)).await?;
     send(socket, WsServer::Widgets(session.list_widgets())).await?;
     send(socket, WsServer::ShellNames(session.list_shell_names())).await?;
     send(socket, WsServer::Shells(session.list_shells())).await?;
-    // Replay stored Claude events so reconnecting browsers see recent history.
-    for event in session.list_claude_events() {
-        send(socket, WsServer::ClaudeEvent(event)).await?;
-    }
 
     // Send video stream snapshot on connect.
     send(socket, WsServer::VideoStreams(session.list_video_streams())).await?;
@@ -168,9 +159,6 @@ async fn handle_socket(socket: &mut WebSocket, session: Arc<Session>, ice_server
 
     let mut shells_stream = session.subscribe_shells();
     let mut notes_stream = session.subscribe_notes();
-    let mut text_blocks_stream = session.subscribe_text_blocks();
-    let mut drawings_stream = session.subscribe_drawings();
-    let mut source_files_stream = session.subscribe_source_files();
     let mut widget_stream = session.subscribe_widgets();
     let mut video_streams_stream = session.subscribe_video_streams();
     loop {
@@ -196,18 +184,6 @@ async fn handle_socket(socket: &mut WebSocket, session: Arc<Session>, ice_server
             }
             Some(notes) = notes_stream.next() => {
                 send(socket, WsServer::Notes(notes)).await?;
-                continue;
-            }
-            Some(text_blocks) = text_blocks_stream.next() => {
-                send(socket, WsServer::TextBlocks(text_blocks)).await?;
-                continue;
-            }
-            Some(drawings) = drawings_stream.next() => {
-                send(socket, WsServer::Drawings(drawings)).await?;
-                continue;
-            }
-            Some((root, root_path, files)) = source_files_stream.next() => {
-                send(socket, WsServer::SourceFiles(root, root_path, files)).await?;
                 continue;
             }
             Some(widgets) = widget_stream.next() => {
@@ -313,9 +289,6 @@ async fn handle_socket(socket: &mut WebSocket, session: Arc<Session>, ice_server
                     }
                 });
             }
-            WsClient::Chat(msg) => {
-                session.send_chat(user_id, &msg)?;
-            }
             WsClient::Ping(ts) => {
                 send(socket, WsServer::Pong(ts)).await?;
             }
@@ -344,28 +317,6 @@ async fn handle_socket(socket: &mut WebSocket, session: Arc<Session>, ice_server
                     continue;
                 }
                 if let Err(err) = session.delete_note(id) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::OpenFileTree(x, y, root) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                let id = session.counter().next_wid();
-                let widget = WsWidget { x, y, w: 250, h: 400, kind: WsWidgetKind::FileTree { root }, collapsed: false, name: None };
-                if let Err(err) = session.add_widget(id, widget) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::OpenFileCard(x, y, path) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                let id = session.counter().next_wid();
-                let widget = WsWidget { x, y, w: 320, h: 400, kind: WsWidgetKind::FileCard { path }, collapsed: false, name: None };
-                if let Err(err) = session.add_widget(id, widget) {
                     send(socket, WsServer::Error(err.to_string())).await?;
                 }
             }
@@ -405,84 +356,7 @@ async fn handle_socket(socket: &mut WebSocket, session: Arc<Session>, ice_server
                 session.set_shell_name(id, name);
             }
             WsClient::SetWidgetName(id, name) => {
-                // Get the instanceId before mutating (needed for CLI persistence).
-                let instance_id = session.get_widget_instance_id(id);
-                if let Err(err) = session.set_widget_name(id, name.clone()) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                } else if let Some(iid) = instance_id {
-                    // Notify CLI to persist the name.
-                    session.update_tx().try_send(
-                        ServerMessage::SetWidgetName(SetWidgetNameRequest {
-                            instance_id: iid,
-                            name,
-                        })
-                    ).ok();
-                }
-            }
-            WsClient::DescribeFiles(paths) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                session.request_describe_files(paths);
-            }
-            WsClient::UpdateFileMetadata(path, update) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                let proto_msg = session.update_source_file_metadata(&path, &update);
-                session
-                    .update_tx()
-                    .send(ServerMessage::UpdateFileMetadata(proto_msg))
-                    .await?;
-                // If an image name was provided, push the image bytes to the CLI.
-                if let Some(ref name) = update.image_name {
-                    if !name.is_empty() {
-                        if let Some(img_path) = session.get_source_file_image_path(&path) {
-                            // img_path is like "/uploads/{session}/{filename}" — strip leading /
-                            let local = img_path.trim_start_matches('/');
-                            match tokio::fs::read(local).await {
-                                Ok(data) => {
-                                    let old_name = update
-                                        .old_image_name
-                                        .clone()
-                                        .unwrap_or_default();
-                                    session.update_tx()
-                                        .send(ServerMessage::ImageFile(ImageFile {
-                                            name: name.clone(),
-                                            data: data.into(),
-                                            old_name,
-                                        }))
-                                        .await
-                                        .ok();
-                                }
-                                Err(e) => warn!("image push: could not read {local}: {e}"),
-                            }
-                        }
-                    }
-                }
-            }
-            WsClient::OpenClaudeFeed(x, y, instance_id) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                // Deduplicate: silently ignore if a feed for this instance already exists.
-                if session.claude_feed_exists(&instance_id) {
-                    continue;
-                }
-                let id = session.counter().next_wid();
-                let widget = WsWidget {
-                    x,
-                    y,
-                    w: 320,
-                    h: 400,
-                    kind: WsWidgetKind::ClaudeFeed { instance_id },
-                    collapsed: false,
-                    name: None,
-                };
-                if let Err(err) = session.add_widget(id, widget) {
+                if let Err(err) = session.set_widget_name(id, name) {
                     send(socket, WsServer::Error(err.to_string())).await?;
                 }
             }
@@ -592,126 +466,6 @@ async fn handle_socket(socket: &mut WebSocket, session: Arc<Session>, ice_server
                     }
                 }
             }
-            WsClient::HighlightComponent(name) => {
-                session.broadcast_highlight(name);
-            }
-            WsClient::OpenAppOverlay(x, y) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                let id = session.counter().next_wid();
-                let widget = WsWidget {
-                    x,
-                    y,
-                    w: 320,
-                    h: 280,
-                    kind: WsWidgetKind::AppOverlay {
-                        url: String::new(),
-                        allow_open_file: true,
-                        allow_open_claude: true,
-                    },
-                    collapsed: false,
-                    name: None,
-                };
-                if let Err(err) = session.add_widget(id, widget) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::UpdateAppOverlay(wid, url, allow_open_file, allow_open_claude) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                let kind = WsWidgetKind::AppOverlay { url, allow_open_file, allow_open_claude };
-                if let Err(err) = session.update_widget_kind(wid, kind) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::CreateTextBlock(x, y) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                let id = session.counter().next_tid();
-                if let Err(err) = session.add_text_block(id, x, y) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::UpdateTextBlock(id, block) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                if let Err(err) = session.update_text_block(id, block) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::DeleteTextBlock(id) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                if let Err(err) = session.delete_text_block(id) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::CreateDrawing(drawing) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                let id = session.counter().next_did();
-                if let Err(err) = session.add_drawing(id, drawing) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::DeleteDrawing(id) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                if let Err(err) = session.delete_drawing(id) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::CreateSlide(slide) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                let id = session.counter().next_slid();
-                if let Err(err) = session.add_slide(id, slide) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::UpdateSlide(id, slide) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                if let Err(err) = session.update_slide(id, slide) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::DeleteSlide(id) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                if let Err(err) = session.delete_slide(id) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
-            WsClient::ReorderSlides(orders) => {
-                if let Err(e) = session.check_write_permission(user_id) {
-                    send(socket, WsServer::Error(e.to_string())).await?;
-                    continue;
-                }
-                if let Err(err) = session.reorder_slides(orders) {
-                    send(socket, WsServer::Error(err.to_string())).await?;
-                }
-            }
             WsClient::OpenIdeEditor(x, y, workspace_label) => {
                 if let Err(e) = session.check_write_permission(user_id) {
                     send(socket, WsServer::Error(e.to_string())).await?;
@@ -788,8 +542,34 @@ async fn handle_socket(socket: &mut WebSocket, session: Arc<Session>, ice_server
                     }
                 }
             }
-            WsClient::RequestContextSnapshot => {
-                session.request_context_snapshot();
+            WsClient::UploadChunk(chunk) => {
+                let refusal = if session.check_write_permission(user_id).is_err() {
+                    Some("you need write access to upload files")
+                } else if !session.uploads_available() {
+                    Some("the sshx client on the host is offline or too old for uploads (run `sshx update`)")
+                } else if chunk.data.len() > MAX_UPLOAD_CHUNK {
+                    Some("upload chunk too large")
+                } else {
+                    None
+                };
+                if let Some(reason) = refusal {
+                    let status = WsServer::FileUploadStatus(chunk.id, 0, String::new(), reason.into());
+                    send(socket, status).await?;
+                    continue;
+                }
+                // Relayed unchanged: the data is end-to-end encrypted. Awaiting the
+                // send applies backpressure to this browser if the CLI falls behind.
+                session
+                    .update_tx()
+                    .send(ServerMessage::FileChunk(FileChunk {
+                        id: chunk.id,
+                        name: chunk.name,
+                        size: chunk.size,
+                        pos: chunk.pos,
+                        enc_base: chunk.enc_base,
+                        data: chunk.data,
+                    }))
+                    .await?;
             }
             WsClient::PushImageWidget(wid, new_name, old_name) => {
                 if let Err(e) = session.check_write_permission(user_id) {
@@ -838,6 +618,9 @@ async fn handle_socket(socket: &mut WebSocket, session: Arc<Session>, ice_server
     }
     Ok(())
 }
+
+/// Largest accepted chunk of a browser file upload (the browser sends 256 KiB).
+const MAX_UPLOAD_CHUNK: usize = 1 << 20;
 
 /// Rename an uploaded file on disk to match a new user-chosen name.
 /// Returns the new URL path (e.g. `/uploads/session/newname.png`) or None on failure.

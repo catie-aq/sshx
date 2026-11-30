@@ -13,9 +13,10 @@
   import { Encrypt } from "./encrypt";
   import { createLock } from "./lock";
   import { Srocket } from "./srocket";
-  import type { WsClient, WsClaudeEvent, WsDrawing, WsFileMetadataUpdate, WsIceCandidate, WsNote, WsServer, WsSlide, WsSourceFile, WsTextBlock, WsUser, WsVideoStream, WsWidget, WsWinsize } from "./protocol";
+  import type { WsClient, WsIceCandidate, WsNote, WsServer, WsUser, WsVideoStream, WsWidget, WsWinsize } from "./protocol";
   import { makeToast } from "./toast";
-  import Chat, { type ChatMessage } from "./ui/Chat.svelte";
+  import { Uploader, shellQuote } from "./upload";
+  import UploadPanel from "./ui/UploadPanel.svelte";
   import ChooseName from "./ui/ChooseName.svelte";
   import NameList from "./ui/NameList.svelte";
   import NetworkInfo from "./ui/NetworkInfo.svelte";
@@ -25,24 +26,13 @@
   import XTerm from "./ui/XTerm.svelte";
   import Avatars from "./ui/Avatars.svelte";
   import LiveCursor from "./ui/LiveCursor.svelte";
-  import FileTreePanel from "./ui/FileTreePanel.svelte";
-  import FileCard from "./ui/FileCard.svelte";
-  import ClaudeActivityFeed from "./ui/ClaudeActivityFeed.svelte";
-  import ClaudeExecutionGraph from "./ui/ClaudeExecutionGraph.svelte";
-  import LibraryCard from "./ui/LibraryCard.svelte";
   import CommandPalette from "./ui/CommandPalette.svelte";
   import ScreenShareWidget from "./ui/ScreenShareWidget.svelte";
   import ImageWidget from "./ui/ImageWidget.svelte";
-  import AppOverlayWidget from "./ui/AppOverlayWidget.svelte";
   import IdeEditorWidget from "./ui/IdeEditorWidget.svelte";
   import CircleButton from "./ui/CircleButton.svelte";
   import CircleButtons from "./ui/CircleButtons.svelte";
-  import TextBlock from "./ui/TextBlock.svelte";
-  import DrawingLayer from "./ui/DrawingLayer.svelte";
-  import SlideRegion from "./ui/SlideRegion.svelte";
-  import Timeline from "./ui/Timeline.svelte";
   import ContextMenu from "./ui/ContextMenu.svelte";
-  import OpenFileDialog from "./ui/OpenFileDialog.svelte";
   import type { SearchItem } from "./protocol";
   import { slide } from "./action/slide";
   import { TouchZoom, INITIAL_ZOOM } from "./action/touchZoom";
@@ -50,8 +40,6 @@
   import { settings } from "./settings";
   import { EyeIcon } from "svelte-feather-icons";
   import "$lib/fonts"; // Load all font CSS
-  import { type SelectionItem, type SelectionRect, normalizeRect, rectContainsPoint } from "$lib/selection";
-  import { UndoHistory, type HistoryAction } from "$lib/history";
 
   export let id: string;
 
@@ -301,7 +289,6 @@
   let center = [0, 0];
   let zoom = INITIAL_ZOOM;
 
-  let showChat = false; // @hmr:keep
   let settingsOpen = false; // @hmr:keep
   let showNetworkInfo = false; // @hmr:keep
   let commandPaletteOpen = false; // @hmr:keep
@@ -309,9 +296,6 @@
   let contextMenuX = 0;
   let contextMenuY = 0;
   let contextMenuCanvasPos: [number, number] = [0, 0];
-  let filePickerOpen = false;
-  let filePickerScreenPos: [number, number] = [0, 0];
-  let filePickerCanvasPos: [number, number] = [0, 0];
   let shellNames = new Map<number, string>(); // local-only terminal labels
   let terminalTitles = new Map<number, string>(); // shell-reported titles (e.g. user@host:~/dir)
 
@@ -364,128 +348,14 @@
       }
       // When a terminal is focused, let it capture all keys except Ctrl+K (command palette).
       if (focused.length > 0) return;
-      // Edition hotkeys — auto-activate edition major mode
-      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+      // N: add a sticky note.
+      if (e.key === "n" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         const tag = (e.target as HTMLElement)?.tagName;
         const editable = (e.target as HTMLElement)?.isContentEditable;
         if (tag !== "INPUT" && tag !== "TEXTAREA" && !editable) {
-          if (e.key === "t") {
-            e.preventDefault();
-            majorMode = "edition";
-            textToolActive = !textToolActive;
-            if (!textToolActive) textToolGhost = null;
-            else { drawingTool = null; }
-          }
-          if (e.key === "n") {
-            e.preventDefault();
-            majorMode = "edition";
-            handleCreateNote();
-          }
-          if (e.key === "l") {
-            e.preventDefault();
-            majorMode = "edition";
-            drawingTool = drawingTool === "pencil" ? null : "pencil";
-            if (drawingTool) { textToolActive = false; textToolGhost = null; }
-          }
-          if (e.key === "h" && !e.shiftKey) {
-            e.preventDefault();
-            majorMode = "edition";
-            drawingTool = drawingTool === "highlighter" ? null : "highlighter";
-            if (drawingTool) { textToolActive = false; textToolGhost = null; }
-          }
-        }
-      }
-      if (e.key === "Escape" && textToolActive) {
-        textToolActive = false;
-        textToolGhost = null;
-      }
-      if (e.key === "Escape" && drawingTool) {
-        drawingTool = null;
-      }
-      if (e.key === "Escape" && slideshowPlaying) {
-        stopSlideshowPlay();
-      }
-      // Arrow key navigation in slideshow play mode
-      if (slideshowPlaying) {
-        if (e.key === "ArrowRight" || e.key === "ArrowDown") {
           e.preventDefault();
-          navigateToSlide(Math.min(currentSlideIndex + 1, sortedSlides.length - 1));
+          handleCreateNote();
         }
-        if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
-          e.preventDefault();
-          navigateToSlide(Math.max(currentSlideIndex - 1, 0));
-        }
-      }
-      if (e.key === "Escape" && selectedItems.length > 0) {
-        selectedItems = [];
-      }
-      // Ctrl+C: copy selected items
-      if ((e.metaKey || e.ctrlKey) && e.key === "c" && selectedItems.length > 0) {
-        const tag = (e.target as HTMLElement)?.tagName;
-        const editable = (e.target as HTMLElement)?.isContentEditable;
-        if (tag === "INPUT" || tag === "TEXTAREA" || editable) return;
-        e.preventDefault();
-        clipboard = selectedItems.map((item) => {
-          if (item.type === "note") return { type: "note", data: { ...notes.get(item.id) } };
-          if (item.type === "textBlock") return { type: "textBlock", data: { ...textBlocks.get(item.id) } };
-          if (item.type === "drawing") return { type: "drawing", data: { ...drawings.get(item.id) } };
-          return { type: item.type, data: null };
-        }).filter((c) => c.data !== null);
-      }
-      // Ctrl+V: paste clipboard
-      if ((e.metaKey || e.ctrlKey) && e.key === "v" && clipboard.length > 0) {
-        const tag = (e.target as HTMLElement)?.tagName;
-        const editable = (e.target as HTMLElement)?.isContentEditable;
-        if (tag === "INPUT" || tag === "TEXTAREA" || editable) return;
-        e.preventDefault();
-        const offset = 40;
-        for (const item of clipboard) {
-          if (item.type === "note" && item.data) {
-            srocket?.send({ createNote: [item.data.x + offset, item.data.y + offset] });
-          } else if (item.type === "textBlock" && item.data) {
-            srocket?.send({ createTextBlock: [item.data.x + offset, item.data.y + offset] });
-          } else if (item.type === "drawing" && item.data) {
-            const d = item.data;
-            const shifted = [...d.points];
-            for (let i = 0; i < shifted.length; i += 2) {
-              shifted[i] += offset;
-              shifted[i + 1] += offset;
-            }
-            srocket?.send({ createDrawing: { ...d, points: shifted } });
-          }
-        }
-      }
-      // Ctrl+Z: undo
-      if ((e.metaKey || e.ctrlKey) && e.key === "z" && !e.shiftKey) {
-        const tag = (e.target as HTMLElement)?.tagName;
-        const editable = (e.target as HTMLElement)?.isContentEditable;
-        if (tag === "INPUT" || tag === "TEXTAREA" || editable) return;
-        e.preventDefault();
-        const action = undoHistory.undo();
-        if (action) applyUndoAction(action);
-      }
-      // Ctrl+Shift+Z: redo
-      if ((e.metaKey || e.ctrlKey) && e.key === "z" && e.shiftKey) {
-        const tag = (e.target as HTMLElement)?.tagName;
-        const editable = (e.target as HTMLElement)?.isContentEditable;
-        if (tag === "INPUT" || tag === "TEXTAREA" || editable) return;
-        e.preventDefault();
-        const action = undoHistory.redo();
-        if (action) applyRedoAction(action);
-      }
-      // Delete/Backspace: delete selected items
-      if ((e.key === "Delete" || e.key === "Backspace") && selectedItems.length > 0) {
-        const tag = (e.target as HTMLElement)?.tagName;
-        const editable = (e.target as HTMLElement)?.isContentEditable;
-        if (tag === "INPUT" || tag === "TEXTAREA" || editable) return;
-        e.preventDefault();
-        for (const item of selectedItems) {
-          if (item.type === "note") srocket?.send({ deleteNote: item.id });
-          else if (item.type === "textBlock") srocket?.send({ deleteTextBlock: item.id });
-          else if (item.type === "widget") srocket?.send({ closeWidget: item.id });
-          else if (item.type === "drawing") srocket?.send({ deleteDrawing: item.id });
-        }
-        selectedItems = [];
       }
     }
     window.addEventListener("keydown", handleGlobalKey);
@@ -523,6 +393,7 @@
 
   let encrypt: Encrypt;
   let srocket: Srocket<WsServer, WsClient> | null = null;
+  let uploader: Uploader | null = null;
 
   let connected = false;
   let exitReason: string | null = null;
@@ -531,6 +402,7 @@
   const writers: Record<number, (data: string) => void> = {};
   const termWrappers: Record<number, HTMLDivElement> = {};
   const termElements: Record<number, HTMLDivElement> = {};
+  const xterms: Record<number, XTerm> = {};
   const chunknums: Record<number, number> = {};
   const locks: Record<number, any> = {};
   let userId = 0;
@@ -599,8 +471,6 @@
   let resizingCell = [0, 0]; // Pixel dimensions of a single terminal cell.
   let resizingSize: WsWinsize; // Last resize message sent.
 
-  let majorMode: "none" | "edition" | "slides" = "none";
-  let workspaceOpen = false;
   let notes = new Map<number, WsNote>(); // Nid → WsNote
   let movingNote: number | null = null; // Nid being dragged
   let movingNoteOrigin = [0, 0]; // [dx, dy] offset from note origin
@@ -610,8 +480,9 @@
   let resizingNote: { nid: number; startW: number; startH: number; startX: number; startY: number } | null = null;
 
   function startNoteResize(e: MouseEvent, nid: number, note: WsNote) {
-    const w = note.w || 260;
-    const h = note.h || 160;
+    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>(".sticky-note");
+    const w = note.w || el?.offsetWidth || 260;
+    const h = note.h || el?.offsetHeight || 160;
     resizingNote = { nid, startW: w, startH: h, startX: e.clientX, startY: e.clientY };
     window.addEventListener("pointermove", onNoteResizeMove);
     window.addEventListener("pointerup", onNoteResizeEnd, { once: true });
@@ -641,355 +512,27 @@
     window.removeEventListener("pointermove", onNoteResizeMove);
   }
 
-  let textBlocks = new Map<number, WsTextBlock>(); // Tid → WsTextBlock
-  let movingTextBlock: number | null = null;
-  let movingTextBlockOrigin = [0, 0];
-  let movingTextBlockPos: { x: number; y: number } | null = null;
-  let textToolActive = false;
-  let textToolGhost: { x: number; y: number } | null = null;
-  let pendingAutoFocusPos: [number, number] | null = null;
-  let pendingAutoFocusTid: number | null = null;
-
-  // Drawing state
-  let drawings = new Map<number, WsDrawing>();
-  let drawingTool: "pencil" | "highlighter" | null = null;
-  let drawingColor = "#ffffff";
-
-  // Slide state
-  let slides = new Map<number, WsSlide>();
-  let slideshowMode = false;
-  let slideshowPlaying = false;
-  let currentSlideIndex = 0;
-  let movingSlide: number | null = null;
-  let movingSlideOrigin = [0, 0];
-  let movingSlidePos: { x: number; y: number } | null = null;
-  let resizingSlide: { slid: number; startW: number; startH: number; startX: number; startY: number } | null = null;
-
-  $: sortedSlides = [...slides.entries()].sort(([, a], [, b]) => a.order - b.order);
-
-  function handleCreateSlide() {
-    const [ox, oy] = getConstantOffset();
-    const cx = Math.round(center[0] + window.innerWidth / 2 / zoom - ox);
-    const cy = Math.round(center[1] + window.innerHeight / 2 / zoom - oy);
-    const order = slides.size + 1;
-    srocket?.send({ createSlide: { x: cx - 480, y: cy - 270, w: 960, h: 540, order, label: "" } });
-  }
-
-  function navigateToSlide(index: number) {
-    const sorted = sortedSlides;
-    if (index < 0 || index >= sorted.length) return;
-    currentSlideIndex = index;
-    const [, slide] = sorted[index];
-    // Center viewport on slide, compensating for the constant CSS offset
-    const zoomTarget = Math.min(
-      window.innerWidth / slide.w,
-      window.innerHeight / slide.h,
-    ) * 0.85;
-    touchZoom.moveTo([
-      slide.x + slide.w / 2 - CONSTANT_OFFSET_LEFT / zoomTarget,
-      slide.y + slide.h / 2 - CONSTANT_OFFSET_TOP / zoomTarget,
-    ], zoomTarget);
-  }
-
-  function startSlideshowPlay() {
-    slideshowPlaying = true;
-    if (sortedSlides.length > 0) navigateToSlide(0);
-  }
-
-  function stopSlideshowPlay() {
-    slideshowPlaying = false;
-  }
-
-  let pdfExporting = false;
-
-  async function handleExportPdf() {
-    if (pdfExporting || sortedSlides.length === 0) return;
-    pdfExporting = true;
-
-    try {
-      const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
-        import("html2canvas"),
-        import("jspdf"),
-      ]);
-
-      // Save current viewport state
-      const savedCenter = [...touchZoom.center];
-      const savedZoom = touchZoom.zoom;
-
-      // Hide UI overlays during capture
-      const overlays = fabricEl.parentElement?.querySelectorAll<HTMLElement>(
-        ".absolute.top-20, .absolute.bottom-4, .absolute.top-4"
-      );
-      overlays?.forEach((el) => (el.style.visibility = "hidden"));
-
-      const captures: { canvas: HTMLCanvasElement; w: number; h: number }[] = [];
-
-      for (let i = 0; i < sortedSlides.length; i++) {
-        const [, sl] = sortedSlides[i];
-
-        // Navigate to slide (this animates over 350ms)
-        navigateToSlide(i);
-        // Wait for animation + render settle
-        await new Promise((r) => setTimeout(r, 500));
-        await tick();
-
-        // Capture the full viewport
-        const captured = await html2canvas(fabricEl, {
-          backgroundColor: null,
-          scale: 2,
-          useCORS: true,
-          logging: false,
-        });
-
-        captures.push({ canvas: captured, w: sl.w, h: sl.h });
-      }
-
-      // Restore UI overlays
-      overlays?.forEach((el) => (el.style.visibility = ""));
-
-      // Restore viewport
-      touchZoom.center = savedCenter;
-      touchZoom.zoom = savedZoom;
-
-      // Build PDF — use first slide's aspect ratio as page size
-      if (captures.length === 0) return;
-
-      // Use landscape A4-ish sizing based on viewport aspect ratio
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const orientation = vw >= vh ? "landscape" : "portrait";
-      const pdf = new jsPDF({
-        orientation,
-        unit: "px",
-        format: [vw, vh],
-        hotfixes: ["px_scaling"],
-      });
-
-      for (let i = 0; i < captures.length; i++) {
-        if (i > 0) pdf.addPage([vw, vh], orientation);
-        const imgData = captures[i].canvas.toDataURL("image/png");
-        pdf.addImage(imgData, "PNG", 0, 0, vw, vh);
-      }
-
-      pdf.save("slides-export.pdf");
-      makeToast({ kind: "success", message: `Exported ${captures.length} slide(s) to PDF` });
-    } catch (err) {
-      console.error("PDF export failed:", err);
-      makeToast({ kind: "error", message: "PDF export failed — see console for details" });
-    } finally {
-      pdfExporting = false;
-    }
-  }
-
-  // Selection state
-  let selectedItems: SelectionItem[] = [];
-  let selectionRect: SelectionRect | null = null;
-  let isSelecting = false;
-
-  // Undo/redo
-  const undoHistory = new UndoHistory();
-
-  // Clipboard (local, for copy/paste)
-  let clipboard: { type: string; data: any }[] = [];
-
-  // Alt+drag duplication tracking
-  let altDragActive = false;
-
-  function applyUndoAction(action: HistoryAction) {
-    switch (action.type) {
-      case "createNote":
-        srocket?.send({ deleteNote: action.id });
-        break;
-      case "deleteNote":
-        srocket?.send({ createNote: [action.data.x, action.data.y] });
-        break;
-      case "updateNote":
-        srocket?.send({ updateNote: [action.id, action.before] });
-        break;
-      case "createTextBlock":
-        srocket?.send({ deleteTextBlock: action.id });
-        break;
-      case "deleteTextBlock":
-        srocket?.send({ createTextBlock: [action.data.x, action.data.y] });
-        break;
-      case "updateTextBlock":
-        srocket?.send({ updateTextBlock: [action.id, action.before] });
-        break;
-      case "createDrawing":
-        srocket?.send({ deleteDrawing: action.id });
-        break;
-      case "deleteDrawing":
-        srocket?.send({ createDrawing: action.data });
-        break;
-      case "batch":
-        for (const a of action.actions) applyUndoAction(a);
-        break;
-    }
-  }
-
-  function applyRedoAction(action: HistoryAction) {
-    switch (action.type) {
-      case "createNote":
-        srocket?.send({ createNote: [action.data.x, action.data.y] });
-        break;
-      case "deleteNote":
-        srocket?.send({ deleteNote: action.id });
-        break;
-      case "updateNote":
-        srocket?.send({ updateNote: [action.id, action.after] });
-        break;
-      case "createTextBlock":
-        srocket?.send({ createTextBlock: [action.data.x, action.data.y] });
-        break;
-      case "deleteTextBlock":
-        srocket?.send({ deleteTextBlock: action.id });
-        break;
-      case "updateTextBlock":
-        srocket?.send({ updateTextBlock: [action.id, action.after] });
-        break;
-      case "createDrawing":
-        srocket?.send({ createDrawing: action.data });
-        break;
-      case "deleteDrawing":
-        srocket?.send({ deleteDrawing: action.id });
-        break;
-      case "batch":
-        for (const a of action.actions) applyRedoAction(a);
-        break;
-    }
-  }
-
-  /** Compute items inside a selection rectangle. */
-  function computeSelection(rect: SelectionRect): SelectionItem[] {
-    const nr = normalizeRect(rect);
-    const items: SelectionItem[] = [];
-    for (const [nid, note] of notes) {
-      if (rectContainsPoint(nr, note.x, note.y, note.w || 260, note.h || 160)) {
-        items.push({ type: "note", id: nid });
-      }
-    }
-    for (const [tid, block] of textBlocks) {
-      if (rectContainsPoint(nr, block.x, block.y, 200, 40)) {
-        items.push({ type: "textBlock", id: tid });
-      }
-    }
-    for (const [wid, widget] of widgets) {
-      if (rectContainsPoint(nr, widget.x, widget.y, widget.w, widget.h)) {
-        items.push({ type: "widget", id: wid });
-      }
-    }
-    return items;
-  }
-
-  // Workspace intelligence state
-  let workspaceRootName = "workspace"; // project folder name, e.g. "my-project"
-  let sourceFiles = new Map<string, WsSourceFile>(); // path → metadata
-  // Per-Claude-session activity state
-  type ClaudeInstance = {
-    sessionId: string;
-    events: WsClaudeEvent[];
-    transcriptPath: string | null;
-    /** Name derived from the first user_message in this session. */
-    sessionName: string | null;
-    /** User-set custom name (from widget.name, propagated from widgetDiff). */
-    widgetName: string | null;
-    /** UNIX timestamp (seconds) of the transcript file's last modification. */
-    fileMtime: number | null;
-    /** True once a session_end event has been received (/exit command). */
-    closed: boolean;
-  };
-  let claudeInstances = new Map<string, ClaudeInstance>();
-  // Track sessions for which we already auto-opened a panel (prevents re-opening on reconnect).
-  const autoOpenedClaudeSessions = new Set<string>();
-
-  // PID of the running claude process, null if not found.
-  let claudePid: string | null = null;
-  let claudePidDead = false;
-
-  // Latest context snapshot from the CLI (markdown), or null if none received.
-  let latestContextSnapshot: string | null = null;
-  // Increments on each new snapshot arrival so the child component always reacts,
-  // even when the snapshot content is identical to the previous one.
-  let contextSnapshotVersion = 0;
-
-  // Per-shell input buffers for detecting the "claude" command.
-  const inputBuffers: Record<number, string> = {};
-  // True once "claude" has been typed as a command in any shell, or events arrive.
-  let claudeDetectedLocally = false;
-  $: claudeActive = claudeDetectedLocally || [...claudeInstances.values()].some((i) => i.events.length > 0);
-
-  $: searchItems = [
-    ...shells.map(([sid, ws]): SearchItem => {
-      const name = shellNames.get(sid);
-      return {
-        type: "terminal",
-        id: sid,
-        label: name || `Terminal ${sid}`,
-        sublabel: name ? `Terminal ${sid}` : "",
-        x: ws.x,
-        y: ws.y,
-      };
-    }),
-    ...[...widgets.entries()].map(([wid, w]): SearchItem => {
-      const fileMeta = w.kind.type === "fileCard" ? sourceFiles.get(w.kind.path) : null;
-      return {
-        type: w.kind.type === "fileTree" ? "fileTree" : "fileCard",
-        id: wid,
-        label: w.kind.type === "fileCard" ? w.kind.path : w.kind.type === "fileTree" ? `File Tree: ${w.kind.root}` : "Widget",
-        sublabel: w.kind.type === "fileCard" ? (fileMeta?.kind ?? "File") : "Tree",
-        description: fileMeta?.description || undefined,
-        x: w.x,
-        y: w.y,
-      };
-    }),
-  ] satisfies SearchItem[];
-
-  // Auto-open: when true, Claude activity panels and FileCards are opened automatically.
-  let autoOpenClaude = false;
-  let autoOpenCards = false;
-  let autoOpenOffset = 0; // cascade so cards don't stack exactly on top of each other
-
-  /** Extract a file path from a tool_use event's content JSON. */
-  function extractFilePathFromEvent(event: WsClaudeEvent): string | null {
-    if (event.kind !== "tool_use") return null;
-    try {
-      const input = JSON.parse(event.content);
-      for (const key of ["path", "file_path", "filename", "file"]) {
-        if (typeof input[key] === "string") return input[key];
-      }
-    } catch {
-      const m = event.content.match(/"(?:path|file_path|filename)"\s*:\s*"([^"]+)"/);
-      if (m) return m[1];
-    }
-    return null;
-  }
   let widgets = new Map<number, WsWidget>(); // Wid → widget
   let movingWidget: number | null = null; // Wid being dragged
   let movingWidgetOrigin = [0, 0];
   let movingWidgetPos: { x: number; y: number } | null = null;
 
-  // Client-side-only library panels (not persisted to server).
-  let libraryPanels = new Map<string, { x: number; y: number; w: number; h: number }>();
-  let movingLibrary: string | null = null;
-  let movingLibraryOrigin = [0, 0];
-  let movingLibraryPos: { x: number; y: number } | null = null;
-  let resizingLibrary: { name: string; startW: number; startH: number; startX: number; startY: number } | null = null;
-
   let resizingWidget: { wid: number; startW: number; startH: number; startX: number; startY: number } | null = null;
+
+  $: searchItems = shells.map(([sid, ws]): SearchItem => {
+    const name = shellNames.get(sid);
+    return {
+      type: "terminal",
+      id: sid,
+      label: name || `Terminal ${sid}`,
+      sublabel: name ? `Terminal ${sid}` : "",
+      x: ws.x,
+      y: ws.y,
+    };
+  });
 
   /** Last known mouse position in canvas (infinite grid) coordinates. Updated on every mousemove. */
   let lastCanvasMousePos: [number, number] | null = null;
-
-  // Pending input for the next newly-created terminal (used by "Open in Claude Code").
-  let pendingShellInput: string | null = null;
-  let shellIdsBeforeCreate = new Set<number>();
-
-  // FileCard deduplication: highlighted widget ID and its auto-clear timer.
-  let highlightedWidgetId: number | null = null;
-  let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
-
-  let chatMessages: ChatMessage[] = [];
-  let newMessages = false;
 
   let serverLatencies: number[] = [];
   let shellLatencies: number[] = [];
@@ -1032,6 +575,7 @@
 
     encrypt = await Encrypt.new(key);
     const encryptedZeros = await encrypt.zeros();
+    uploader = new Uploader(encrypt, (msg) => srocket?.send(msg));
 
     const writeEncryptedZeros = writePassword
       ? await (await Encrypt.new(writePassword)).zeros()
@@ -1087,25 +631,6 @@
               srocket?.send({ subscribe: [id, chunknums[id]] });
             }
           }
-          // Pre-fill a newly created terminal with a pending command.
-          if (pendingShellInput) {
-            for (const [id] of message.shells) {
-              if (!shellIdsBeforeCreate.has(id)) {
-                const text = pendingShellInput;
-                pendingShellInput = null;
-                // Small delay so the shell PTY is ready to receive input.
-                setTimeout(() => {
-                  handleInput(id, new TextEncoder().encode(text));
-                }, 400);
-                break;
-              }
-            }
-          }
-        } else if (message.hear) {
-          const [uid, name, msg] = message.hear;
-          chatMessages.push({ uid, name, msg, sentAt: new Date() });
-          chatMessages = chatMessages;
-          if (!showChat) newMessages = true;
         } else if (message.shellLatency !== undefined) {
           const shellLatency = Number(message.shellLatency);
           shellLatencies = [...shellLatencies, shellLatency].slice(-10);
@@ -1122,127 +647,6 @@
             notes.set(nid, note);
           }
           notes = notes; // trigger reactivity
-        } else if (message.textBlocks) {
-          textBlocks = new Map(message.textBlocks);
-        } else if (message.textBlockDiff) {
-          const [tid, block] = message.textBlockDiff;
-          if (block === null) {
-            textBlocks.delete(tid);
-          } else {
-            textBlocks.set(tid, block);
-            // Auto-focus newly created text block
-            if (pendingAutoFocusPos && block.x === pendingAutoFocusPos[0] && block.y === pendingAutoFocusPos[1]) {
-              pendingAutoFocusTid = tid;
-              pendingAutoFocusPos = null;
-              requestAnimationFrame(() => { pendingAutoFocusTid = null; });
-            }
-          }
-          textBlocks = textBlocks;
-        } else if (message.drawings) {
-          drawings = new Map(message.drawings);
-        } else if (message.drawingDiff) {
-          const [did, drawing] = message.drawingDiff;
-          if (drawing === null) {
-            drawings.delete(did);
-          } else {
-            drawings.set(did, drawing);
-          }
-          drawings = drawings;
-        } else if (message.slides) {
-          slides = new Map(message.slides);
-        } else if (message.slideDiff) {
-          const [slid, slide] = message.slideDiff;
-          if (slide === null) {
-            slides.delete(slid);
-          } else {
-            slides.set(slid, slide);
-          }
-          slides = slides;
-        } else if (message.sourceFiles) {
-          const [root, _rootPath, files] = message.sourceFiles;
-          workspaceRootName = root || "workspace";
-          sourceFiles = new Map(files.map((f) => [f.path, f]));
-        } else if (message.claudeEvent) {
-          const ev = message.claudeEvent;
-          if (ev.kind === "transcript") {
-            // Synthetic marker event — store transcript path on the instance keyed
-            // by the session UUID embedded in the filename (= ev.sessionId).
-            const sid = ev.sessionId || ev.content; // fallback: use path as key
-            let inst = claudeInstances.get(sid) ?? { sessionId: sid, events: [], transcriptPath: null, sessionName: null, widgetName: null, fileMtime: null, closed: false };
-            inst.transcriptPath = ev.content;
-            if (ev.fileMtime != null) inst.fileMtime = ev.fileMtime;
-            claudeInstances.set(sid, inst);
-            claudeInstances = claudeInstances;
-            // Auto-open the Claude activity panel for this session if we haven't
-            // done so already in this browser session (prevents re-opening on reconnect).
-            if (autoOpenClaude && hasWriteAccess && !autoOpenedClaudeSessions.has(sid)) {
-              autoOpenedClaudeSessions.add(sid);
-              const alreadyOpen = [...widgets.values()].some(
-                (w) => w.kind.type === "claudeFeed" && (w.kind as any).instanceId === sid,
-              );
-              if (!alreadyOpen) {
-                const [ox, oy] = getConstantOffset();
-                const x = Math.round(center[0] + window.innerWidth / 2 / zoom - ox);
-                const y = Math.round(center[1] + window.innerHeight / 2 / zoom - oy);
-                srocket?.send({ openClaudeFeed: [x, y, sid] });
-              }
-            }
-          } else if (ev.kind === "session_end") {
-            // Claude /exit command — mark session closed and auto-close its widget.
-            const sid = ev.sessionId;
-            const inst = claudeInstances.get(sid);
-            if (inst) {
-              inst.closed = true;
-              claudeInstances.set(sid, inst);
-              claudeInstances = claudeInstances;
-            }
-            if (hasWriteAccess) {
-              // Close the ClaudeFeed widget for this session, if one is open.
-              for (const [wid, w] of widgets) {
-                if (w.kind.type === "claudeFeed" && (w.kind as any).instanceId === sid) {
-                  srocket?.send({ closeWidget: wid });
-                  break;
-                }
-              }
-            }
-          } else if (ev.kind === "claude_pid") {
-            // PID status update from the background tracker.
-            if (ev.tool === "dead") {
-              claudePidDead = true;
-            } else if (ev.tool === "running") {
-              claudePid = ev.content;
-              claudePidDead = false;
-            }
-          } else {
-            // Route event to its per-session instance (or "" fallback).
-            const sid = ev.sessionId;
-            let inst = claudeInstances.get(sid) ?? { sessionId: sid, events: [], transcriptPath: null, sessionName: null, widgetName: null, fileMtime: null, closed: false };
-            // Derive session name from first user_message.
-            if (inst.sessionName === null && ev.kind === "user_message" && ev.content.trim()) {
-              inst.sessionName = ev.content.trim().replace(/\s+/g, " ").slice(0, 60);
-            }
-            inst.events = [...inst.events.slice(-199), ev];
-            claudeInstances.set(sid, inst);
-            claudeInstances = claudeInstances;
-            // Auto-open: if enabled and this is a tool_use with a readable file path,
-            // create a FileCard widget if one doesn't already exist.
-            if (autoOpenCards && hasWriteAccess && ev.kind === "tool_use") {
-              const filePath = extractFilePathFromEvent(ev);
-              if (filePath) {
-                const exists = [...widgets.values()].some(
-                  (w) => w.kind.type === "fileCard" && w.kind.path === filePath,
-                );
-                if (!exists) {
-                  const [ox, oy] = getConstantOffset();
-                  const n = autoOpenOffset;
-                  const x = Math.round(center[0] + window.innerWidth / 2 / zoom - ox + n * 30);
-                  const y = Math.round(center[1] + window.innerHeight / 2 / zoom - oy + n * 30);
-                  autoOpenOffset = (autoOpenOffset + 1) % 8;
-                  srocket?.send({ openFileCard: [x, y, filePath] });
-                }
-              }
-            }
-          }
         } else if (message.widgets) {
           widgets = new Map(message.widgets);
         } else if (message.widgetDiff) {
@@ -1250,20 +654,7 @@
           if (widget === null) {
             widgets.delete(wid);
           } else {
-            if (widget.kind?.type === "ideEditor") {
-              console.log("[sshx] IDE widget received:", JSON.stringify(widget.kind));
-            }
             widgets.set(wid, widget);
-            // Propagate custom widget name into claudeInstances so the dropdown shows it.
-            if (widget.kind.type === "claudeFeed" && widget.kind.instanceId) {
-              const iid = widget.kind.instanceId;
-              const inst = claudeInstances.get(iid);
-              if (inst) {
-                inst.widgetName = widget.name ?? null;
-                claudeInstances.set(iid, inst);
-                claudeInstances = claudeInstances;
-              }
-            }
           }
           widgets = widgets; // trigger reactivity
         } else if (message.shellNames) {
@@ -1372,16 +763,8 @@
           ideStates = ideStates; // trigger reactivity
         } else if (message.editLock) {
           editLock = message.editLock;
-        } else if (message.contextSnapshot !== undefined) {
-          latestContextSnapshot = message.contextSnapshot;
-          contextSnapshotVersion++;
-        } else if (message.highlightComponent) {
-          // Forward to any connected overlay tabs (e.g. Next.js dev server).
-          try {
-            const bc = new BroadcastChannel("sshx-overlay");
-            bc.postMessage({ type: "HighlightComponent", name: message.highlightComponent });
-            bc.close();
-          } catch (_) {}
+        } else if (message.fileUploadStatus) {
+          uploader?.handleStatus(message.fileUploadStatus);
         } else if (message.error) {
           console.warn("Server error: " + message.error);
         }
@@ -1453,17 +836,6 @@
 
   let counter = 0n;
 
-  function handleOpenFileTree() {
-    if (hasWriteAccess === false) {
-      makeToast({ kind: "info", message: "You are in read-only mode." });
-      return;
-    }
-    const [ox, oy] = getConstantOffset();
-    const x = Math.round(center[0] + window.innerWidth / 2 / zoom - ox);
-    const y = Math.round(center[1] + window.innerHeight / 2 / zoom - oy);
-    srocket?.send({ openFileTree: [x, y, workspaceRootName] });
-  }
-
   function startWidgetResize(e: PointerEvent, wid: number, widget: WsWidget) {
     resizingWidget = { wid, startW: widget.w, startH: widget.h, startX: e.clientX, startY: e.clientY };
     window.addEventListener("pointermove", onWidgetResizeMove);
@@ -1489,23 +861,8 @@
     const rw = Math.round(w);
     const rh = Math.round(h);
     srocket?.send({ resizeWidget: [resizingWidget.wid, rw, rh] });
-    // Persist dimensions to JSON for fileCard widgets so they reopen at the same size.
-    if (hasWriteAccess) {
-      const widget = widgets.get(resizingWidget.wid);
-      if (widget?.kind.type === "fileCard") {
-        srocket?.send({ updateFileMetadata: [widget.kind.path, { widgetW: rw, widgetH: rh }] });
-      }
-    }
     resizingWidget = null;
     window.removeEventListener("pointermove", onWidgetResizeMove);
-  }
-
-  function handleToggleWorkspace() {
-    workspaceOpen = !workspaceOpen;
-    // Open a FileTree widget the first time workspace is toggled on.
-    if (workspaceOpen && ![...widgets.values()].some((w) => w.kind.type === "fileTree")) {
-      handleOpenFileTree();
-    }
   }
 
   // Derive list of active IDE editor widgets for the toolbar dropdown.
@@ -1515,51 +872,6 @@
       wid,
       w.kind.type === "ideEditor" ? w.kind.workspaceLabel : "IDE",
     ]);
-
-  // Derive whether an AppOverlay widget exists and is visible.
-  $: appOverlayOpen = [...widgets.values()].some(
-    (w) => w.kind.type === "appOverlay" && !w.collapsed,
-  );
-
-  function handleToggleAppOverlay() {
-    // Find existing AppOverlay widget.
-    for (const [wid, w] of widgets) {
-      if (w.kind.type === "appOverlay") {
-        if (w.collapsed) {
-          srocket?.send({ setWidgetCollapsed: [wid, false] });
-        } else {
-          // Already visible — scroll to it.
-          const targetZoom = Math.min(zoom, INITIAL_ZOOM);
-          touchZoom.moveTo([w.x, w.y], targetZoom);
-        }
-        return;
-      }
-    }
-    // No widget exists — create one at viewport center.
-    if (!hasWriteAccess) return;
-    const [ox, oy] = getConstantOffset();
-    const x = Math.round(center[0] + window.innerWidth / 2 / zoom - ox);
-    const y = Math.round(center[1] + window.innerHeight / 2 / zoom - oy);
-    srocket?.send({ openAppOverlay: [x, y] });
-  }
-
-  /**
-   * If a FileCard for `path` already exists on the canvas, navigate to it,
-   * highlight it for 2 s, and return true.  Returns false if it doesn't exist.
-   */
-  function focusExistingFileCard(path: string): boolean {
-    for (const [wid, w] of widgets) {
-      if (w.kind.type === "fileCard" && w.kind.path === path) {
-        const targetZoom = Math.min(zoom, INITIAL_ZOOM);
-        touchZoom.moveTo([w.x, w.y], targetZoom);
-        highlightedWidgetId = wid;
-        if (highlightClearTimer !== null) clearTimeout(highlightClearTimer);
-        highlightClearTimer = setTimeout(() => { highlightedWidgetId = null; }, 2000);
-        return true;
-      }
-    }
-    return false;
-  }
 
   async function handleCreate() {
     if (hasWriteAccess === false) {
@@ -1581,21 +893,6 @@
       y: winsize.y,
       width: termWrappers[id].clientWidth,
       height: termWrappers[id].clientHeight,
-    }));
-    const { x, y } = arrangeNewTerminal(existing);
-    srocket?.send({ create: [x, y] });
-    touchZoom.moveTo([x, y], INITIAL_ZOOM);
-  }
-
-  function handleCreateWithInput(command: string) {
-    if (!hasWriteAccess) return;
-    shellIdsBeforeCreate = new Set(shells.map(([id]) => id));
-    pendingShellInput = command;
-    const existing = shells.map(([id, winsize]) => ({
-      x: winsize.x,
-      y: winsize.y,
-      width: termWrappers[id]?.clientWidth ?? 200,
-      height: termWrappers[id]?.clientHeight ?? 150,
     }));
     const { x, y } = arrangeNewTerminal(existing);
     srocket?.send({ create: [x, y] });
@@ -1630,25 +927,6 @@
     counter += BigInt(data.length); // Must increment before the `await`.
     const encrypted = await encrypt.segment(0x200000000n, offset, data);
     srocket?.send({ data: [id, encrypted, offset] });
-
-    // Detect the "claude" command being run in any terminal.
-    if (!claudeDetectedLocally) {
-      const text = new TextDecoder().decode(data);
-      inputBuffers[id] ??= "";
-      for (const ch of text) {
-        if (ch === "\r" || ch === "\n") {
-          const line = inputBuffers[id].trim();
-          if (line === "claude" || line.startsWith("claude ")) {
-            claudeDetectedLocally = true;
-          }
-          inputBuffers[id] = "";
-        } else if (ch === "\x7f" || ch === "\b") {
-          inputBuffers[id] = inputBuffers[id].slice(0, -1);
-        } else {
-          inputBuffers[id] += ch;
-        }
-      }
-    }
   }
 
   // --- Screen share / WebRTC helpers ---
@@ -1945,21 +1223,6 @@
           y: Math.round(y - movingVideoOrigin[1]),
         };
         sendMove({ moveVideoStream: [movingVideo, movingVideoPos.x, movingVideoPos.y] });
-      } else if (movingLibrary !== null && movingLibraryPos) {
-        const [x, y] = normalizePosition(event);
-        movingLibraryPos = {
-          x: Math.round(x - movingLibraryOrigin[0]),
-          y: Math.round(y - movingLibraryOrigin[1]),
-        };
-      } else if (resizingLibrary !== null) {
-        const dw = (event.clientX - resizingLibrary.startX) / zoom;
-        const dh = (event.clientY - resizingLibrary.startY) / zoom;
-        const panel = libraryPanels.get(resizingLibrary.name);
-        if (panel) {
-          panel.w = Math.max(180, resizingLibrary.startW + dw);
-          panel.h = Math.max(120, resizingLibrary.startH + dh);
-          libraryPanels = libraryPanels;
-        }
       } else if (movingWidget !== null && movingWidgetPos) {
         const [x, y] = normalizePosition(event);
         movingWidgetPos = {
@@ -1975,14 +1238,6 @@
         };
         const base = notes.get(movingNote);
         if (base) sendMove({ updateNote: [movingNote, { ...base, ...movingNotePos }] });
-      } else if (movingTextBlock !== null && movingTextBlockPos) {
-        const [x, y] = normalizePosition(event);
-        movingTextBlockPos = {
-          x: Math.round(x - movingTextBlockOrigin[0]),
-          y: Math.round(y - movingTextBlockOrigin[1]),
-        };
-        const base = textBlocks.get(movingTextBlock);
-        if (base) sendMove({ updateTextBlock: [movingTextBlock, { ...base, ...movingTextBlockPos }] });
       } else if (moving !== -1 && !movingIsDone) {
         const [x, y] = normalizePosition(event);
         movingSize = {
@@ -2006,34 +1261,6 @@
         }
       }
 
-      // Slide move
-      if (movingSlide !== null && movingSlidePos) {
-        const [x, y] = normalizePosition(event);
-        movingSlidePos = {
-          x: Math.round(x - movingSlideOrigin[0]),
-          y: Math.round(y - movingSlideOrigin[1]),
-        };
-      }
-
-      // Slide resize
-      if (resizingSlide !== null) {
-        const dw = (event.clientX - resizingSlide.startX) / zoom;
-        const dh = (event.clientY - resizingSlide.startY) / zoom;
-        const sl = slides.get(resizingSlide.slid);
-        if (sl) {
-          sl.w = Math.max(200, Math.round(resizingSlide.startW + dw));
-          sl.h = Math.max(150, Math.round(resizingSlide.startH + dh));
-          slides = slides;
-        }
-      }
-
-      // Rubber band selection
-      if (isSelecting && selectionRect) {
-        const [x, y] = normalizePosition(event);
-        selectionRect = { ...selectionRect, x2: x, y2: y };
-        selectedItems = computeSelection(selectionRect);
-      }
-
       lastCanvasMousePos = normalizePosition(event);
       sendCursor({ setCursor: lastCanvasMousePos });
     }
@@ -2044,37 +1271,6 @@
     }
 
     function handleMouseEnd(event: MouseEvent) {
-      // End rubber band selection
-      if (isSelecting) {
-        isSelecting = false;
-        if (selectionRect) {
-          selectedItems = computeSelection(selectionRect);
-        }
-        selectionRect = null;
-      }
-
-      // End slide move
-      if (movingSlide !== null && movingSlidePos) {
-        const sl = slides.get(movingSlide);
-        if (sl) {
-          srocket?.send({ updateSlide: [movingSlide, { ...sl, x: movingSlidePos.x, y: movingSlidePos.y }] });
-          sl.x = movingSlidePos.x;
-          sl.y = movingSlidePos.y;
-          slides = slides;
-        }
-        movingSlide = null;
-        movingSlidePos = null;
-      }
-
-      // End slide resize
-      if (resizingSlide !== null) {
-        const sl = slides.get(resizingSlide.slid);
-        if (sl) {
-          srocket?.send({ updateSlide: [resizingSlide.slid, sl] });
-        }
-        resizingSlide = null;
-      }
-
       if (movingVideo !== null && movingVideoPos) {
         sendMove.cancel();
         srocket?.send({ moveVideoStream: [movingVideo, movingVideoPos.x, movingVideoPos.y] });
@@ -2088,18 +1284,6 @@
         }
         movingVideo = null;
         movingVideoPos = null;
-      }
-
-      if (movingLibrary !== null && movingLibraryPos) {
-        const existing = libraryPanels.get(movingLibrary);
-        libraryPanels.set(movingLibrary, { ...movingLibraryPos, w: existing?.w ?? 240, h: existing?.h ?? 220 });
-        libraryPanels = libraryPanels;
-        movingLibrary = null;
-        movingLibraryPos = null;
-      }
-
-      if (resizingLibrary !== null) {
-        resizingLibrary = null;
       }
 
       if (movingWidget !== null && movingWidgetPos) {
@@ -2129,19 +1313,6 @@
         }
         movingNote = null;
         movingNotePos = null;
-      }
-
-      if (movingTextBlock !== null && movingTextBlockPos) {
-        sendMove.cancel();
-        const base = textBlocks.get(movingTextBlock);
-        if (base) {
-          srocket?.send({ updateTextBlock: [movingTextBlock, { ...base, ...movingTextBlockPos }] });
-          base.x = movingTextBlockPos.x;
-          base.y = movingTextBlockPos.y;
-          textBlocks = textBlocks;
-        }
-        movingTextBlock = null;
-        movingTextBlockPos = null;
       }
 
       if (moving !== -1) {
@@ -2176,58 +1347,170 @@
     };
   });
 
-  // Paste handler: paste an image from the clipboard onto the canvas.
-  // If the mouse is over a FileCard, fill that card's image. Otherwise create a new ImageWidget.
+  /**
+   * Put an image on the canvas at `at` (canvas coordinates) as an ImageWidget.
+   * The server also saves a copy in the host's `.sshx/images/`.
+   * Returns false if the image is too large for the canvas.
+   */
+  async function placeImage(blob: File, at: [number, number]): Promise<boolean> {
+    const formData = new FormData();
+    formData.append("file", blob);
+    try {
+      const res = await fetch(`/api/s/${id}/upload`, { method: "POST", body: formData });
+      if (res.status === 413) return false;
+      if (!res.ok) {
+        makeToast({ kind: "error", message: `Could not upload image (HTTP ${res.status}).` });
+        return true;
+      }
+      const { url } = await res.json() as { url: string };
+      const [mx, my] = at;
+      const ext = (blob.name?.split(".").pop() || "png").toLowerCase();
+      const imageName = blob.name && blob.name.trim().length > 0
+        ? blob.name
+        : `image-${Date.now()}.${ext}`;
+      srocket?.send({ createImageWidget: [mx, my, url, imageName, imageName] });
+    } catch (err) {
+      console.error("Image upload failed:", err);
+      makeToast({ kind: "error", message: "Image upload failed." });
+    }
+    return true;
+  }
+
+  /**
+   * Upload files to the host (`.sshx/uploads/`). With a target terminal, each
+   * saved path is typed into it, in order, like dropping a file onto a local
+   * terminal. Progress is shown by the UploadPanel.
+   */
+  async function uploadToHost(files: File[], targetShell: number | null) {
+    if (!uploader || files.length === 0) return;
+    const pending = files.map((file) => uploader!.upload(file));
+    for (const [i, promise] of pending.entries()) {
+      try {
+        const path = await promise;
+        if (targetShell !== null) xterms[targetShell]?.paste(shellQuote(path) + " ");
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        makeToast({ kind: "error", message: `Upload of ${files[i].name} failed: ${reason}` }, 6000);
+      }
+    }
+  }
+
+  /** The terminal whose window contains `el`, if any. */
+  function shellContaining(el: EventTarget | null): number | null {
+    if (!(el instanceof Node)) return null;
+    for (const [sid, wrapper] of Object.entries(termWrappers)) {
+      if (wrapper?.contains(el)) return Number(sid);
+    }
+    return null;
+  }
+
+  // Paste handler: paste an image from the clipboard onto the canvas as an ImageWidget.
+  // Other pasted files are uploaded to the host, with their path typed into
+  // the focused terminal if there is one.
   onMount(() => {
     async function handlePaste(e: ClipboardEvent) {
       if (!hasWriteAccess) return;
       const items = e.clipboardData?.items;
       if (!items) return;
+      const files: File[] = [];
       for (const item of Array.from(items)) {
+        if (item.kind !== "file") continue;
+        const blob = item.getAsFile();
+        if (!blob) continue;
         if (item.type.startsWith("image/")) {
           e.preventDefault();
-          const blob = item.getAsFile();
-          if (!blob) return;
-          const formData = new FormData();
-          formData.append("file", blob);
-          try {
-            const res = await fetch(`/api/s/${id}/upload`, { method: "POST", body: formData });
-            if (!res.ok) return;
-            const { url } = await res.json() as { url: string };
-            // Check if mouse is over a FileCard (hit-test in canvas coords)
-            const [mx, my] = lastCanvasMousePos ?? [0, 0];
-            let hoveredFilePath: string | null = null;
-            for (const [, w] of widgets) {
-              if (w.kind.type !== "fileCard") continue;
-              if (mx >= w.x && mx <= w.x + w.w && my >= w.y && my <= w.y + w.h) {
-                hoveredFilePath = w.kind.path;
-                break;
-              }
-            }
-            const ext = (blob.name?.split(".").pop() || "png").toLowerCase();
-            const pastedName = blob.name && blob.name.trim().length > 0
-              ? blob.name
-              : `image-${Date.now()}.${ext}`;
-            if (hoveredFilePath) {
-              srocket?.send({
-                updateFileMetadata: [
-                  hoveredFilePath,
-                  { imagePath: url, imageName: pastedName },
-                ],
-              });
-            } else {
-              const [cx, cy] = lastCanvasMousePos ?? [0, 0];
-              srocket?.send({ createImageWidget: [cx, cy, url, pastedName, pastedName] });
-            }
-          } catch (err) {
-            console.error("Image paste upload failed:", err);
+          if (!(await placeImage(blob, lastCanvasMousePos ?? [0, 0]))) {
+            makeToast({ kind: "error", message: "Image too large to paste on the canvas — drop it instead to upload it to the host." }, 5000);
           }
-          break;
+          return;
         }
+        files.push(blob);
+      }
+      if (files.length > 0) {
+        e.preventDefault();
+        await uploadToHost(files, focused[0] ?? null);
       }
     }
     document.addEventListener("paste", handlePaste);
     return () => document.removeEventListener("paste", handlePaste);
+  });
+
+  // Drag-and-drop of files from the desktop:
+  // - onto a terminal: upload to the host and type the saved path(s);
+  // - onto the canvas: images become image widgets (as when pasted), other
+  //   files are uploaded to the host's `.sshx/uploads/`.
+  let dragActive = false;
+  let dropShell: number | null = null;
+  let dragHideTimer: ReturnType<typeof setTimeout> | undefined;
+
+  onMount(() => {
+    const carriesFiles = (e: DragEvent) =>
+      e.dataTransfer?.types.includes("Files") ?? false;
+
+    function handleDragOver(e: DragEvent) {
+      if (!carriesFiles(e)) return;
+      e.preventDefault(); // Allow dropping (otherwise the browser opens the file).
+      if (e.dataTransfer) e.dataTransfer.dropEffect = hasWriteAccess ? "copy" : "none";
+      dragActive = true;
+      dropShell = shellContaining(e.target);
+      // `dragover` fires continuously while over the page; when it stops, the
+      // drag has left the window or been cancelled.
+      clearTimeout(dragHideTimer);
+      dragHideTimer = setTimeout(() => {
+        dragActive = false;
+        dropShell = null;
+      }, 200);
+    }
+
+    async function handleDrop(e: DragEvent) {
+      if (!carriesFiles(e) || !e.dataTransfer) return;
+      e.preventDefault();
+      clearTimeout(dragHideTimer);
+      dragActive = false;
+      dropShell = null;
+      if (!hasWriteAccess) {
+        makeToast({ kind: "info", message: "You are in read-only mode." });
+        return;
+      }
+
+      const files: File[] = [];
+      let folders = 0;
+      for (const item of Array.from(e.dataTransfer.items)) {
+        if (item.kind !== "file") continue;
+        if (item.webkitGetAsEntry?.()?.isDirectory) {
+          folders++;
+          continue;
+        }
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+      if (folders > 0) {
+        makeToast({ kind: "error", message: "Folders can't be uploaded — compress them into an archive first." }, 5000);
+      }
+
+      const targetShell = shellContaining(e.target);
+      if (targetShell !== null) {
+        await uploadToHost(files, targetShell);
+        return;
+      }
+      // Images go on the canvas; others (and images too large for the canvas)
+      // are uploaded to the host.
+      const [x, y] = normalizePosition(e);
+      const placed = await Promise.all(
+        files.map((f, i) =>
+          f.type.startsWith("image/") ? placeImage(f, [x + 24 * i, y + 24 * i]) : false,
+        ),
+      );
+      await uploadToHost(files.filter((_, i) => !placed[i]), null);
+    }
+
+    window.addEventListener("dragover", handleDragOver);
+    window.addEventListener("drop", handleDrop);
+    return () => {
+      window.removeEventListener("dragover", handleDragOver);
+      window.removeEventListener("drop", handleDrop);
+      clearTimeout(dragHideTimer);
+    };
   });
 
   let focused: number[] = [];
@@ -2242,9 +1525,9 @@
 <!-- Wheel handler stops native macOS Chrome zooming on pinch. -->
 <main
   class="p-8"
-  class:cursor-nwse-resize={resizing !== -1 || resizingWidget !== null || resizingLibrary !== null || resizingNote !== null}
-  class:cursor-grabbing={resizing === -1 && resizingWidget === null && (moving !== -1 || movingWidget !== null || movingNote !== null || movingTextBlock !== null || movingLibrary !== null)}
-  class:select-none={resizing !== -1 || resizingWidget !== null || resizingLibrary !== null || resizingNote !== null || resizingSlide !== null || moving !== -1 || movingWidget !== null || movingNote !== null || movingTextBlock !== null || movingLibrary !== null || movingSlide !== null}
+  class:cursor-nwse-resize={resizing !== -1 || resizingWidget !== null || resizingNote !== null}
+  class:cursor-grabbing={resizing === -1 && resizingWidget === null && (moving !== -1 || movingWidget !== null || movingNote !== null)}
+  class:select-none={resizing !== -1 || resizingWidget !== null || resizingNote !== null || moving !== -1 || movingWidget !== null || movingNote !== null}
   on:wheel={(event) => event.preventDefault()}
 >
   <div
@@ -2258,45 +1541,12 @@
       mobile={isTouchDevice}
       hasTerminals={shells.length > 0}
       {connected}
-      {newMessages}
       {hasWriteAccess}
-      {workspaceOpen}
       {isSharing}
-      {appOverlayOpen}
-      hiddenStreamCount={0}
-      claudeInstances={claudeInstances}
-      {claudeActive}
-      {autoOpenClaude}
-      on:create={handleCreate}
-      {textToolActive}
-      {drawingTool}
-      {drawingColor}
-      {majorMode}
-      on:createNote={handleCreateNote}
-      on:toggleTextTool={() => {
-        textToolActive = !textToolActive;
-        if (!textToolActive) textToolGhost = null;
-      }}
-      on:toggleDrawingTool={({ detail }) => {
-        drawingTool = detail;
-        if (drawingTool) { textToolActive = false; textToolGhost = null; }
-      }}
-      on:colorChange={({ detail }) => { drawingColor = detail; }}
-      on:toggleWorkspace={handleToggleWorkspace}
-      on:openClaudeInstance={({ detail: sid }) => {
-        if (!hasWriteAccess) return;
-        const [ox, oy] = getConstantOffset();
-        const x = Math.round(center[0] + window.innerWidth / 2 / zoom - ox);
-        const y = Math.round(center[1] + window.innerHeight / 2 / zoom - oy);
-        srocket?.send({ openClaudeFeed: [x, y, sid] });
-      }}
-      on:resumeClaudeInTerminal={({ detail: sid }) => {
-        handleCreateWithInput(`claude --resume ${sid}`);
-      }}
-      on:toggleAutoOpenClaude={() => { autoOpenClaude = !autoOpenClaude; }}
       {ideAvailable}
       {ideEditors}
-      on:toggleAppOverlay={handleToggleAppOverlay}
+      on:create={handleCreate}
+      on:createNote={handleCreateNote}
       on:focusIde={({ detail: wid }) => {
         const w = widgets.get(wid);
         if (w) {
@@ -2313,21 +1563,6 @@
         const y = Math.round(center[1] + window.innerHeight / 2 / zoom - oy);
         srocket?.send({ openIdeEditor: [x, y, ""] });
       }}
-      on:majorModeChange={({ detail }) => {
-        majorMode = detail;
-        // When switching to slides, enable slideshow mode; when leaving, disable it
-        slideshowMode = detail === "slides";
-        // When leaving edition mode, deactivate edition tools
-        if (detail !== "edition") {
-          textToolActive = false;
-          textToolGhost = null;
-          drawingTool = null;
-        }
-      }}
-      on:chat={() => {
-        showChat = !showChat;
-        newMessages = false;
-      }}
       on:settings={() => {
         settingsOpen = true;
       }}
@@ -2337,7 +1572,6 @@
       on:search={() => (commandPaletteOpen = true)}
       on:startScreenShare={handleStartScreenShare}
       on:stopScreenShare={handleStopScreenShare}
-      on:showStreams={() => {}}
       on:fullscreenTerminal={() => {
         // Fullscreen the focused terminal, or the first one available
         const target = focused.length > 0 ? focused[focused.length - 1] : (shells.length > 0 ? shells[0][0] : null);
@@ -2361,39 +1595,26 @@
 
   </div>
 
-  <!-- Timeline panel (right side, visible in slideshow mode) -->
-  {#if slideshowMode}
-    <div class="absolute top-20 right-4 z-10 pointer-events-auto">
-      <Timeline
-        {slides}
-        currentIndex={currentSlideIndex}
-        playing={slideshowPlaying}
-        exporting={pdfExporting}
-        canWrite={hasWriteAccess ?? false}
-        on:navigate={({ detail }) => navigateToSlide(detail)}
-        on:create={handleCreateSlide}
-        on:reorder={({ detail }) => srocket?.send({ reorderSlides: detail })}
-        on:play={startSlideshowPlay}
-        on:exportPdf={handleExportPdf}
-        on:stop={stopSlideshowPlay}
-        on:delete={({ detail: slid }) => srocket?.send({ deleteSlide: slid })}
-      />
-    </div>
-  {/if}
+  <!-- Bottom-left: progress of file uploads to the host -->
+  <div class="absolute bottom-4 left-4 z-10 pointer-events-none">
+    <UploadPanel />
+  </div>
 
-  <!-- Bottom-right panel column: Chat -->
-  {#if showChat}
+  <!-- Hint shown while files are dragged over the page -->
+  {#if dragActive}
     <div
-      class="absolute right-4 z-10 w-80 flex flex-col gap-2 pointer-events-none"
-      style="bottom: {16 + keyboardOffset}px; max-height: calc(100vh - 80px - {keyboardOffset}px);"
+      class="fixed inset-2 z-40 pointer-events-none rounded-xl border-2 border-dashed border-zinc-500 flex justify-center"
+      transition:fade={{ duration: 150 }}
     >
-      <div class="flex-1 min-h-0 flex flex-col pointer-events-auto">
-        <Chat
-          {userId}
-          messages={chatMessages}
-          on:chat={(event) => srocket?.send({ chat: event.detail })}
-          on:close={() => (showChat = false)}
-        />
+      <div class="mt-24 h-fit px-3 py-2 rounded-lg border border-zinc-700 bg-zinc-900/90 text-sm text-zinc-300 shadow-lg">
+        {#if !hasWriteAccess}
+          <span class="text-red-400">Read-only: you can't upload files.</span>
+        {:else if dropShell !== null}
+          Drop to upload to the host and <span class="text-emerald-400">type the path into this terminal</span>
+        {:else}
+          Drop to upload to the host's <span class="font-mono text-emerald-400">.sshx/uploads/</span>
+          <span class="text-zinc-500">· images go on the canvas</span>
+        {/if}
       </div>
     </div>
   {/if}
@@ -2439,7 +1660,6 @@
 
   <div
     class="absolute inset-0 overflow-hidden touch-none"
-    class:cursor-crosshair={textToolActive && !drawingTool}
     bind:this={fabricEl}
     on:contextmenu|preventDefault={(e) => {
       contextMenuX = e.clientX;
@@ -2447,45 +1667,7 @@
       contextMenuCanvasPos = normalizePosition(e);
       contextMenuVisible = true;
     }}
-    on:mousedown={(e) => {
-      // Start rubber band selection on empty canvas (left click, no tool active)
-      if (e.button === 0 && e.target === fabricEl && !textToolActive && !drawingTool && majorMode === "edition") {
-        const [x, y] = normalizePosition(e);
-        selectionRect = { x1: x, y1: y, x2: x, y2: y };
-        isSelecting = true;
-        if (!e.shiftKey) selectedItems = [];
-      }
-      // Alt+click on canvas: deselect
-      if (e.button === 0 && e.target === fabricEl && !e.altKey) {
-        selectedItems = [];
-      }
-    }}
-    on:click={(e) => {
-      if (textToolActive && e.target === fabricEl) {
-        const [x, y] = normalizePosition(e);
-        pendingAutoFocusPos = [x, y];
-        srocket?.send({ createTextBlock: [x, y] });
-        textToolActive = false;
-        textToolGhost = null;
-      }
-    }}
-    on:mousemove={(e) => {
-      if (textToolActive) {
-        textToolGhost = { x: e.clientX, y: e.clientY };
-      }
-    }}
   >
-    <!-- Drawing layer (SVG overlay for pencil/highlighter strokes) -->
-    <DrawingLayer
-      {drawings}
-      {center}
-      {zoom}
-      activeTool={drawingTool}
-      color={drawingColor}
-      canWrite={hasWriteAccess ?? false}
-      on:create={({ detail }) => srocket?.send({ createDrawing: detail })}
-    />
-
     {#each shells as [id, winsize] (id)}
       {@const baseWs = id === resizing ? resizingSize : id === moving ? movingSize : winsize}
       {@const ws = (id === fullscreenTermId && fullscreenTermSize) ? { ...baseWs, ...fullscreenTermSize } : baseWs}
@@ -2496,10 +1678,12 @@
         style:transform-origin={OFFSET_TRANSFORM_ORIGIN_CSS}
         transition:fade|local
         use:slide={{ x: ws.x, y: ws.y, center, zoom, immediate: id === moving }}
+        class:drop-target={dropShell === id}
         bind:this={termWrappers[id]}
         on:pointerdown={(e) => { if (e.button === 1) e.stopPropagation(); }}
       >
         <XTerm
+          bind:this={xterms[id]}
           rows={ws.rows}
           cols={ws.cols}
           shellName={shellNames.get(id) ?? ""}
@@ -2604,10 +1788,8 @@
 
     {#each [...notes] as [nid, note] (nid)}
       {@const pos = nid === movingNote ? movingNotePos ?? note : note}
-      {@const isSelected = selectedItems.some(s => s.type === "note" && s.id === nid)}
       <div
         class="absolute"
-        class:canvas-focus-ring={isSelected}
         style:left={OFFSET_LEFT_CSS}
         style:top={OFFSET_TOP_CSS}
         style:transform-origin={OFFSET_TRANSFORM_ORIGIN_CSS}
@@ -2637,45 +1819,10 @@
       </div>
     {/each}
 
-    {#each [...textBlocks] as [tid, block] (tid)}
-      {@const pos = tid === movingTextBlock ? movingTextBlockPos ?? block : block}
-      {@const isSelected = selectedItems.some(s => s.type === "textBlock" && s.id === tid)}
-      <div
-        class="absolute"
-        class:canvas-focus-ring={isSelected}
-        style:left={OFFSET_LEFT_CSS}
-        style:top={OFFSET_TOP_CSS}
-        style:transform-origin={OFFSET_TRANSFORM_ORIGIN_CSS}
-        transition:fade|local
-        use:slide={{ x: pos.x, y: pos.y, center, zoom, immediate: tid === movingTextBlock }}
-      >
-        <TextBlock
-          {block}
-          canWrite={hasWriteAccess ?? false}
-          autoFocus={tid === pendingAutoFocusTid}
-          on:startMove={({ detail: event }) => {
-            if (!hasWriteAccess) return;
-            const [x, y] = normalizePosition(event);
-            movingTextBlock = tid;
-            movingTextBlockOrigin = [x - block.x, y - block.y];
-            movingTextBlockPos = { x: block.x, y: block.y };
-          }}
-          on:update={({ detail: updatedBlock }) => {
-            srocket?.send({ updateTextBlock: [tid, updatedBlock] });
-          }}
-          on:delete={() => {
-            srocket?.send({ deleteTextBlock: tid });
-          }}
-        />
-      </div>
-    {/each}
-
     {#each [...widgets] as [wid, widget] (wid)}
       {@const pos = wid === movingWidget ? movingWidgetPos ?? widget : widget}
-      {@const isSelected = selectedItems.some(s => s.type === "widget" && s.id === wid)}
       <div
         class="absolute"
-        class:canvas-focus-ring={isSelected}
         style:left={OFFSET_LEFT_CSS}
         style:top={OFFSET_TOP_CSS}
         style:transform-origin={OFFSET_TRANSFORM_ORIGIN_CSS}
@@ -2683,161 +1830,7 @@
         use:slide={{ x: pos.x, y: pos.y, center, zoom, immediate: wid === movingWidget }}
         on:pointerdown|stopPropagation={() => {}}
       >
-        {#if widget.kind.type === "fileTree"}
-          <FileTreePanel
-            {widget}
-            collapsed={widget.collapsed ?? false}
-            files={[...sourceFiles.values()]}
-            canWrite={hasWriteAccess ?? false}
-            on:startMove={({ detail: event }) => {
-              if (!hasWriteAccess) return;
-              const [x, y] = normalizePosition(event);
-              movingWidget = wid;
-              movingWidgetOrigin = [x - widget.x, y - widget.y];
-              movingWidgetPos = { x: widget.x, y: widget.y };
-            }}
-            on:delete={() => srocket?.send({ closeWidget: wid })}
-            on:dragFile={({ detail: { path, event } }) => {
-              if (!hasWriteAccess) return;
-              if (!focusExistingFileCard(path)) {
-                const [x, y] = normalizePosition(event);
-                srocket?.send({ openFileCard: [Math.round(x + 30), Math.round(y), path] });
-              }
-            }}
-            on:collapse={({ detail: newCollapsed }) => {
-              console.log("[collapse] fileTree wid=", wid, "collapsed=", newCollapsed);
-              widget.collapsed = newCollapsed;
-              widgets = widgets;
-              srocket?.send({ setWidgetCollapsed: [wid, newCollapsed] });
-            }}
-          />
-        {:else if widget.kind.type === "fileCard"}
-          <FileCard
-            {widget}
-            collapsed={widget.collapsed ?? false}
-            highlighted={highlightedWidgetId === wid}
-            sessionId={id}
-            file={sourceFiles.get(widget.kind.path) ?? null}
-            canWrite={hasWriteAccess ?? false}
-            on:startMove={({ detail: event }) => {
-              if (!hasWriteAccess) return;
-              const [x, y] = normalizePosition(event);
-              movingWidget = wid;
-              movingWidgetOrigin = [x - widget.x, y - widget.y];
-              movingWidgetPos = { x: widget.x, y: widget.y };
-            }}
-            on:delete={() => srocket?.send({ closeWidget: wid })}
-            on:openFile={({ detail: path }) => {
-              if (!hasWriteAccess) return;
-              if (!focusExistingFileCard(path)) {
-                srocket?.send({ openFileCard: [widget.x + 30, widget.y + 30, path] });
-              }
-            }}
-            on:describe={({ detail: path }) => srocket?.send({ describeFiles: [path] })}
-            on:updateMetadata={({ detail: { path, update } }) => {
-              if (!hasWriteAccess) return;
-              srocket?.send({ updateFileMetadata: [path, update] });
-            }}
-            on:openInClaude={({ detail: { path, question } }) => {
-              handleCreateWithInput(`claude "in file @${path}, ${question}"`);
-            }}
-            on:collapse={({ detail: newCollapsed }) => {
-              console.log("[collapse] fileCard wid=", wid, "collapsed=", newCollapsed);
-              widget.collapsed = newCollapsed;
-              widgets = widgets;
-              srocket?.send({ setWidgetCollapsed: [wid, newCollapsed] });
-            }}
-            on:loadImports={() => {
-              if (!hasWriteAccess || widget.kind.type !== "fileCard") return;
-              const sf = sourceFiles.get(widget.kind.path);
-              if (!sf) return;
-              let offset = 0;
-              for (const imp of sf.localImports) {
-                if (![...widgets.values()].some((w) => w.kind.type === "fileCard" && w.kind.path === imp)) {
-                  srocket?.send({ openFileCard: [widget.x - 320 + offset * 10, widget.y + offset * 15, imp] });
-                  offset++;
-                }
-              }
-            }}
-            on:loadDependents={() => {
-              if (!hasWriteAccess || widget.kind.type !== "fileCard") return;
-              const sf = sourceFiles.get(widget.kind.path);
-              if (!sf) return;
-              let offset = 0;
-              for (const dep of sf.importedBy) {
-                if (![...widgets.values()].some((w) => w.kind.type === "fileCard" && w.kind.path === dep)) {
-                  srocket?.send({ openFileCard: [widget.x + 320 + offset * 10, widget.y + offset * 15, dep] });
-                  offset++;
-                }
-              }
-            }}
-            on:openLibrary={({ detail: libName }) => {
-              if (!libraryPanels.has(libName)) {
-                libraryPanels.set(libName, { x: widget.x - 270, y: widget.y, w: 240, h: 220 });
-              }
-              libraryPanels = libraryPanels;
-            }}
-            {ideAvailable}
-            {ideEditors}
-            on:openInVSCode={({ detail: { path, wid } }) => {
-              const targetWid = wid ?? ideEditors[0]?.[0];
-              if (targetWid == null) return;
-              const ideWidget = widgets.get(targetWid);
-              if (!ideWidget) return;
-              // Pan the canvas to center on the IDE widget
-              const [ox, oy] = getConstantOffset();
-              center[0] = ideWidget.x + ideWidget.w / 2 - (window.innerWidth / 2 - ox) / zoom;
-              center[1] = ideWidget.y + ideWidget.h / 2 - (window.innerHeight / 2 - oy) / zoom;
-              // Tell the IDE widget to open the file
-              ideEditorRefs[targetWid]?.openFile(path);
-            }}
-          />
-        {:else if widget.kind.type === "claudeFeed"}
-          {@const inst = claudeInstances.get(widget.kind.instanceId)}
-          <ClaudeExecutionGraph
-            {widget}
-            collapsed={widget.collapsed ?? false}
-            events={inst?.events ?? []}
-            {claudeActive}
-            transcriptPath={inst?.transcriptPath ?? null}
-            {autoOpenCards}
-            sessionId={widget.kind.instanceId}
-            sessionName={inst?.sessionName ?? null}
-            name={widget.name ?? null}
-            {claudePid}
-            {claudePidDead}
-            contextSnapshot={latestContextSnapshot}
-            {contextSnapshotVersion}
-            on:startMove={({ detail: event }) => {
-              if (!hasWriteAccess) return;
-              const [x, y] = normalizePosition(event);
-              movingWidget = wid;
-              movingWidgetOrigin = [x - widget.x, y - widget.y];
-              movingWidgetPos = { x: widget.x, y: widget.y };
-            }}
-            on:delete={() => srocket?.send({ closeWidget: wid })}
-            on:collapse={({ detail: newCollapsed }) => {
-              widget.collapsed = newCollapsed;
-              widgets = widgets;
-              srocket?.send({ setWidgetCollapsed: [wid, newCollapsed] });
-            }}
-            on:rename={({ detail: newName }) => {
-              if (!hasWriteAccess) return;
-              srocket?.send({ setWidgetName: [wid, newName] });
-            }}
-            on:highlightFile={({ detail: path }) => {
-              if (!focusExistingFileCard(path) && hasWriteAccess) {
-                const [ox, oy] = getConstantOffset();
-                const x = Math.round(center[0] + window.innerWidth / 2 / zoom - ox);
-                const y = Math.round(center[1] + window.innerHeight / 2 / zoom - oy);
-                srocket?.send({ openFileCard: [x, y, path] });
-              }
-            }}
-            on:toggleAutoOpen={() => { autoOpenCards = !autoOpenCards; }}
-            on:ctrlClick={({ detail: e }) => { touchZoom.zoomAtPoint(e.clientX, e.clientY, e.shiftKey ? 1 / 1.4 : 1.4); }}
-            on:requestContextSnapshot={() => { srocket?.send({ requestContextSnapshot: true }); }}
-          />
-        {:else if widget.kind.type === "image"}
+        {#if widget.kind.type === "image"}
           <ImageWidget
             {widget}
             canWrite={hasWriteAccess ?? false}
@@ -2854,28 +1847,6 @@
               const oldName = widget.name ?? "";
               srocket?.send({ setWidgetName: [wid, newName] });
               srocket?.send({ pushImageWidget: [wid, newName, oldName] });
-            }}
-          />
-        {:else if widget.kind.type === "appOverlay"}
-          <AppOverlayWidget
-            {widget}
-            collapsed={widget.collapsed ?? false}
-            canWrite={hasWriteAccess ?? false}
-            on:startMove={({ detail: event }) => {
-              if (!hasWriteAccess) return;
-              const [x, y] = normalizePosition(event);
-              movingWidget = wid;
-              movingWidgetOrigin = [x - widget.x, y - widget.y];
-              movingWidgetPos = { x: widget.x, y: widget.y };
-            }}
-            on:delete={() => srocket?.send({ setWidgetCollapsed: [wid, true] })}
-            on:collapse={({ detail: newCollapsed }) => {
-              widget.collapsed = newCollapsed;
-              widgets = widgets;
-              srocket?.send({ setWidgetCollapsed: [wid, newCollapsed] });
-            }}
-            on:updateSettings={({ detail: { url, allowOpenFile, allowOpenClaude } }) => {
-              srocket?.send({ updateAppOverlay: [wid, url, allowOpenFile, allowOpenClaude] });
             }}
           />
         {:else if widget.kind.type === "ideEditor"}
@@ -2976,100 +1947,6 @@
         </div>
     {/each}
 
-    {#each [...libraryPanels] as [libName, panel] (libName)}
-      {@const pos = libName === movingLibrary ? movingLibraryPos ?? panel : panel}
-      <div
-        class="absolute"
-        style:left={OFFSET_LEFT_CSS}
-        style:top={OFFSET_TOP_CSS}
-        style:transform-origin={OFFSET_TRANSFORM_ORIGIN_CSS}
-        transition:fade|local
-        use:slide={{ x: pos.x, y: pos.y, center, zoom, immediate: libName === movingLibrary }}
-        on:pointerdown|stopPropagation={() => {}}
-      >
-        <LibraryCard
-          name={libName}
-          w={panel.w ?? 240}
-          h={panel.h ?? 220}
-          importedBy={[...sourceFiles.values()].filter((f) => f.libraries.includes(libName)).map((f) => f.path)}
-          on:startMove={({ detail: event }) => {
-            const [x, y] = normalizePosition(event);
-            movingLibrary = libName;
-            movingLibraryOrigin = [x - panel.x, y - panel.y];
-            movingLibraryPos = { x: panel.x, y: panel.y };
-          }}
-          on:startResize={({ detail: e }) => {
-            resizingLibrary = { name: libName, startW: panel.w ?? 240, startH: panel.h ?? 220, startX: e.clientX, startY: e.clientY };
-          }}
-          on:delete={() => {
-            libraryPanels.delete(libName);
-            libraryPanels = libraryPanels;
-          }}
-          on:openFile={({ detail: path }) => {
-            if (!hasWriteAccess) return;
-            if (!focusExistingFileCard(path)) {
-              srocket?.send({ openFileCard: [pos.x + 260, pos.y, path] });
-            }
-          }}
-        />
-      </div>
-    {/each}
-
-    <!-- Slide regions -->
-    {#if slideshowMode}
-      {#each [...slides] as [slid, sl] (slid)}
-        {@const pos = slid === movingSlide ? movingSlidePos ?? sl : sl}
-        <div
-          class="absolute"
-          style:left={OFFSET_LEFT_CSS}
-          style:top={OFFSET_TOP_CSS}
-          style:transform-origin={OFFSET_TRANSFORM_ORIGIN_CSS}
-          use:slide={{ x: pos.x, y: pos.y, center, zoom, immediate: slid === movingSlide }}
-        >
-          <SlideRegion
-            slide={sl}
-            canWrite={hasWriteAccess ?? false}
-            playing={slideshowPlaying}
-            on:startMove={({ detail: event }) => {
-              if (!hasWriteAccess) return;
-              const [x, y] = normalizePosition(event);
-              movingSlide = slid;
-              movingSlideOrigin = [x - sl.x, y - sl.y];
-              movingSlidePos = { x: sl.x, y: sl.y };
-            }}
-            on:startResize={({ detail: e }) => {
-              resizingSlide = { slid, startW: sl.w, startH: sl.h, startX: e.clientX, startY: e.clientY };
-            }}
-            on:delete={() => srocket?.send({ deleteSlide: slid })}
-          />
-        </div>
-      {/each}
-    {/if}
-
-    {#if textToolActive && textToolGhost}
-      <div
-        class="fixed pointer-events-none z-50 text-zinc-400 text-sm bg-zinc-800/80 px-2 py-1 rounded border border-zinc-600"
-        style:left="{textToolGhost.x + 16}px"
-        style:top="{textToolGhost.y + 16}px"
-      >
-        Add text
-      </div>
-    {/if}
-
-    <!-- Rubber band selection rectangle -->
-    {#if isSelecting && selectionRect}
-      {@const nr = normalizeRect(selectionRect)}
-      {@const ox = 0.5 * (typeof window !== 'undefined' ? window.innerWidth : 800) - 378}
-      {@const oy = 0.5 * (typeof window !== 'undefined' ? window.innerHeight : 600) - 240}
-      <div
-        class="absolute pointer-events-none border-2 border-indigo-400 bg-indigo-400/10 rounded"
-        style:left="{(nr.x1 - center[0] + ox) * zoom}px"
-        style:top="{(nr.y1 - center[1] + oy) * zoom}px"
-        style:width="{(nr.x2 - nr.x1) * zoom}px"
-        style:height="{(nr.y2 - nr.y1) * zoom}px"
-        style:z-index="50"
-      />
-    {/if}
   </div>
 
   <CommandPalette
@@ -3086,48 +1963,22 @@
     on:close={() => (contextMenuVisible = false)}
     on:select={({ detail }) => {
       const [cx, cy] = contextMenuCanvasPos;
+      if (!hasWriteAccess) {
+        makeToast({ kind: "info", message: "You are in read-only mode." });
+        return;
+      }
       if (detail === "new-terminal") {
-        if (!hasWriteAccess) { makeToast("error", "Write access required"); return; }
-        if (shells.length >= 14) { makeToast("error", "Maximum 14 terminals"); return; }
+        if (shells.length >= 14) {
+          makeToast({ kind: "error", message: "You can only create up to 14 terminals." });
+          return;
+        }
         srocket?.send({ create: [cx, cy] });
         touchZoom.moveTo([cx, cy], INITIAL_ZOOM);
-      } else if (detail === "new-text") {
-        if (!hasWriteAccess) { makeToast("error", "Write access required"); return; }
-        pendingAutoFocusPos = [cx, cy];
-        srocket?.send({ createTextBlock: [cx, cy] });
       } else if (detail === "new-note") {
-        if (!hasWriteAccess) { makeToast("error", "Write access required"); return; }
         srocket?.send({ createNote: [cx, cy] });
-      } else if (detail === "open-file") {
-        filePickerScreenPos = [contextMenuX, contextMenuY];
-        filePickerCanvasPos = [cx, cy];
-        filePickerOpen = true;
-      } else if (detail === "toggle-file-tree") {
-        if (!hasWriteAccess) { makeToast("error", "Write access required"); return; }
-        const exists = [...widgets.values()].some(w => w.kind.type === "fileTree");
-        if (!exists) {
-          srocket?.send({ openFileTree: [cx, cy, workspaceRootName] });
-        }
-        workspaceOpen = !workspaceOpen;
       }
     }}
   />
-
-  {#if filePickerOpen}
-    <OpenFileDialog
-      x={filePickerScreenPos[0]}
-      y={filePickerScreenPos[1]}
-      files={[...sourceFiles.keys()]}
-      on:open={({ detail: path }) => {
-        filePickerOpen = false;
-        const [cx, cy] = filePickerCanvasPos;
-        if (!focusExistingFileCard(path)) {
-          srocket?.send({ openFileCard: [cx, cy, path] });
-        }
-      }}
-      on:close={() => (filePickerOpen = false)}
-    />
-  {/if}
 
   <!-- Fullscreen terminal overlay (local-only, outside canvas transform) -->
   {#if fullscreenTermId !== null}
@@ -3308,3 +2159,10 @@
     </div>
   {/if}
 </main>
+
+<style lang="postcss">
+  /* Terminal under a file being dragged: the drop target. */
+  .drop-target {
+    @apply outline-dashed outline-2 outline-offset-4 outline-emerald-400 rounded-lg;
+  }
+</style>

@@ -1,6 +1,6 @@
 //! Core logic for sshx sessions, independent of message transport.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::DerefMut;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use sshx_core::{
         browser_command::BrowserCommand as BrowserCmd, server_update::ServerMessage, BrowserCommand,
         InputEvent, SequenceNumbers, VideoFrame,
     },
-    Did, IdCounter, Nid, Sid, Slid, Tid, Uid, Vid, Wid,
+    IdCounter, Nid, Sid, Uid, Vid, Wid,
 };
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tonic::Status;
@@ -22,7 +22,7 @@ use tokio_stream::Stream;
 use tracing::{debug, warn};
 
 use crate::utils::Shutdown;
-use crate::web::protocol::{WsClaudeEvent, WsDrawing, WsEditLock, WsIceCandidate, WsIdeState, WsNote, WsServer, WsSlide, WsSourceFile, WsTextBlock, WsUser, WsVideoStream, WsWidget, WsWidgetKind, WsWinsize};
+use crate::web::protocol::{WsEditLock, WsIceCandidate, WsIdeState, WsNote, WsServer, WsUser, WsVideoStream, WsWidget, WsWidgetKind, WsWinsize};
 
 pub mod snapshot;
 
@@ -82,13 +82,6 @@ pub struct Session {
     /// Watch channel source for the ordered list of notes.
     notes_source: watch::Sender<Vec<(Nid, WsNote)>>,
 
-    /// Cached source file metadata sent by the CLI workspace analyzer.
-    /// Tuple: (rootName, rootPath, files).
-    source_files: RwLock<(String, String, Vec<WsSourceFile>)>,
-
-    /// Watch channel source for source file snapshots; clients get the latest on connect.
-    source_files_source: watch::Sender<(String, String, Vec<WsSourceFile>)>,
-
     /// In-memory widget state.
     widgets: RwLock<HashMap<Wid, WsWidget>>,
 
@@ -97,9 +90,6 @@ pub struct Session {
 
     /// Human-readable names for shell windows, set by browser clients.
     shell_names: RwLock<HashMap<Sid, String>>,
-
-    /// Ring buffer of the last 200 Claude events for browser reconnect replay.
-    claude_events: Mutex<VecDeque<WsClaudeEvent>>,
 
     /// Active video streams (screen shares + offscreen browser streams).
     video_streams: RwLock<HashMap<Vid, WsVideoStream>>,
@@ -119,21 +109,6 @@ pub struct Session {
     /// Per-vid GOP buffer: keyframe + subsequent deltas, for new-viewer catch-up.
     browser_frame_buffers: Mutex<HashMap<Vid, Vec<VideoFrame>>>,
 
-    /// In-memory state for text blocks.
-    text_blocks: RwLock<HashMap<Tid, WsTextBlock>>,
-
-    /// Watch channel source for the ordered list of text blocks.
-    text_blocks_source: watch::Sender<Vec<(Tid, WsTextBlock)>>,
-
-    /// In-memory state for drawing strokes.
-    drawings: RwLock<HashMap<Did, WsDrawing>>,
-
-    /// Watch channel source for the ordered list of drawings.
-    drawings_source: watch::Sender<Vec<(Did, WsDrawing)>>,
-
-    /// In-memory state for slides (slideshow mode).
-    slides: RwLock<HashMap<Slid, WsSlide>>,
-
     /// Triggered from metadata events when an immediate snapshot is needed.
     sync_notify: Notify,
 
@@ -151,6 +126,8 @@ pub struct Session {
 
     /// Whether the CLI has IDE support available.
     ide_available: std::sync::atomic::AtomicBool,
+    /// Whether the CLI (as of its last connection) accepts file uploads.
+    uploads_available: std::sync::atomic::AtomicBool,
 
     /// Per-widget IDE editor state (open files, cursors, selections), keyed by Wid.
     ide_states: RwLock<HashMap<Wid, WsIdeState>>,
@@ -198,29 +175,22 @@ impl Session {
             update_rx,
             notes: RwLock::new(HashMap::new()),
             notes_source: watch::channel(Vec::new()).0,
-            source_files: RwLock::new((String::new(), String::new(), Vec::new())),
-            source_files_source: watch::channel((String::new(), String::new(), Vec::new())).0,
             widgets: RwLock::new(HashMap::new()),
             widget_source: watch::channel(Vec::new()).0,
             shell_names: RwLock::new(HashMap::new()),
-            claude_events: Mutex::new(VecDeque::new()),
             video_streams: RwLock::new(HashMap::new()),
             video_streams_source: watch::channel(Vec::new()).0,
             browser_controllers: RwLock::new(HashMap::new()),
             browser_cmd_senders: Mutex::new(HashMap::new()),
             browser_frame_subscribers: Mutex::new(HashMap::new()),
             browser_frame_buffers: Mutex::new(HashMap::new()),
-            text_blocks: RwLock::new(HashMap::new()),
-            text_blocks_source: watch::channel(Vec::new()).0,
-            drawings: RwLock::new(HashMap::new()),
-            drawings_source: watch::channel(Vec::new()).0,
-            slides: RwLock::new(HashMap::new()),
             sync_notify: Notify::new(),
             shutdown: Shutdown::new(),
             next_tunnel_id: std::sync::atomic::AtomicU32::new(1),
             tunnel_responses: dashmap::DashMap::new(),
             ws_tunnels: dashmap::DashMap::new(),
             ide_available: std::sync::atomic::AtomicBool::new(false),
+            uploads_available: std::sync::atomic::AtomicBool::new(false),
             ide_states: RwLock::new(HashMap::new()),
             edit_lock: RwLock::new(WsEditLock::default()),
         }
@@ -468,19 +438,6 @@ impl Session {
         Ok(())
     }
 
-    /// Send a chat message into the room.
-    pub fn send_chat(&self, id: Uid, msg: &str) -> Result<()> {
-        // Populate the message with the current name in case it's not known later.
-        let name = {
-            let users = self.users.read();
-            users.get(&id).context("user not found")?.name.clone()
-        };
-        self.broadcast
-            .send(WsServer::Hear(id, name, msg.into()))
-            .ok();
-        Ok(())
-    }
-
     /// Send a measurement of the shell latency.
     pub fn send_latency_measurement(&self, latency: u64) {
         self.broadcast.send(WsServer::ShellLatency(latency)).ok();
@@ -550,173 +507,6 @@ impl Session {
             }
             None => bail!("note with id={id} does not exist"),
         }
-    }
-
-    /// Subscribe to text block changes.
-    pub fn subscribe_text_blocks(&self) -> impl Stream<Item = Vec<(Tid, WsTextBlock)>> + Unpin {
-        WatchStream::new(self.text_blocks_source.subscribe())
-    }
-
-    /// List all text blocks in the session.
-    pub fn list_text_blocks(&self) -> Vec<(Tid, WsTextBlock)> {
-        self.text_blocks
-            .read()
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect()
-    }
-
-    /// Add a new text block at the given canvas position.
-    pub fn add_text_block(&self, id: Tid, x: i32, y: i32) -> Result<()> {
-        use std::collections::hash_map::Entry::*;
-        let block = WsTextBlock {
-            x,
-            y,
-            content: String::new(),
-            font_size: "md".into(),
-            color: "#ffffff".into(),
-            align: "left".into(),
-            font: String::new(),
-        };
-        match self.text_blocks.write().entry(id) {
-            Occupied(_) => bail!("text block already exists with id={id}"),
-            Vacant(v) => {
-                v.insert(block.clone());
-            }
-        }
-        self.text_blocks_source.send_modify(|s| s.push((id, block)));
-        self.sync_now();
-        Ok(())
-    }
-
-    /// Update all fields of an existing text block.
-    pub fn update_text_block(&self, id: Tid, block: WsTextBlock) -> Result<()> {
-        {
-            let mut text_blocks = self.text_blocks.write();
-            *text_blocks.get_mut(&id).context("text block not found")? = block.clone();
-        }
-        self.text_blocks_source.send_modify(|s| {
-            if let Some(idx) = s.iter().position(|&(tid, _)| tid == id) {
-                s[idx].1 = block;
-            }
-        });
-        self.sync_now();
-        Ok(())
-    }
-
-    /// Delete a text block by ID.
-    pub fn delete_text_block(&self, id: Tid) -> Result<()> {
-        match self.text_blocks.write().remove(&id) {
-            Some(_) => {
-                self.text_blocks_source
-                    .send_modify(|s| s.retain(|&(tid, _)| tid != id));
-                self.sync_now();
-                Ok(())
-            }
-            None => bail!("text block with id={id} does not exist"),
-        }
-    }
-
-    // --- Drawing methods ---
-
-    /// Receive a notification every time the set of drawings is changed.
-    pub fn subscribe_drawings(&self) -> impl Stream<Item = Vec<(Did, WsDrawing)>> + Unpin {
-        WatchStream::new(self.drawings_source.subscribe())
-    }
-
-    /// Add a new drawing stroke.
-    pub fn add_drawing(&self, id: Did, drawing: WsDrawing) -> Result<()> {
-        self.drawings.write().insert(id, drawing.clone());
-        self.drawings_source.send_modify(|s| s.push((id, drawing)));
-        self.sync_now();
-        Ok(())
-    }
-
-    /// Delete a drawing stroke.
-    pub fn delete_drawing(&self, id: Did) -> Result<()> {
-        match self.drawings.write().remove(&id) {
-            Some(_) => {
-                self.drawings_source
-                    .send_modify(|s| s.retain(|&(did, _)| did != id));
-                self.sync_now();
-                Ok(())
-            }
-            None => bail!("drawing with id={id} does not exist"),
-        }
-    }
-
-    /// Return a snapshot of all drawings.
-    pub fn list_drawings(&self) -> Vec<(Did, WsDrawing)> {
-        self.drawings.read().iter().map(|(&k, v)| (k, v.clone())).collect()
-    }
-
-    // --- Slide methods ---
-
-    /// Add a new slide.
-    pub fn add_slide(&self, id: Slid, slide: WsSlide) -> Result<()> {
-        self.slides.write().insert(id, slide.clone());
-        self.broadcast.send(WsServer::SlideDiff(id, Some(slide))).ok();
-        self.sync_now();
-        Ok(())
-    }
-
-    /// Update an existing slide.
-    pub fn update_slide(&self, id: Slid, slide: WsSlide) -> Result<()> {
-        {
-            let mut slides = self.slides.write();
-            *slides.get_mut(&id).context("slide not found")? = slide.clone();
-        }
-        self.broadcast.send(WsServer::SlideDiff(id, Some(slide))).ok();
-        self.sync_now();
-        Ok(())
-    }
-
-    /// Delete a slide.
-    pub fn delete_slide(&self, id: Slid) -> Result<()> {
-        match self.slides.write().remove(&id) {
-            Some(_) => {
-                self.broadcast.send(WsServer::SlideDiff(id, None)).ok();
-                self.sync_now();
-                Ok(())
-            }
-            None => bail!("slide with id={id} does not exist"),
-        }
-    }
-
-    /// Reorder slides.
-    pub fn reorder_slides(&self, orders: Vec<(Slid, u32)>) -> Result<()> {
-        let mut slides = self.slides.write();
-        for &(ref id, order) in &orders {
-            if let Some(s) = slides.get_mut(id) {
-                s.order = order;
-            }
-        }
-        // Broadcast all changed slides
-        for &(id, _) in &orders {
-            if let Some(s) = slides.get(&id) {
-                let slide: WsSlide = s.clone();
-                self.broadcast.send(WsServer::SlideDiff(id, Some(slide))).ok();
-            }
-        }
-        drop(slides);
-        self.sync_now();
-        Ok(())
-    }
-
-    /// Return a snapshot of all slides.
-    pub fn list_slides(&self) -> Vec<(Slid, WsSlide)> {
-        self.slides.read().iter().map(|(&k, v): (&Slid, &WsSlide)| (k, v.clone())).collect()
-    }
-
-    /// Replace the stored source file metadata and notify all WebSocket clients.
-    pub fn update_source_files(&self, root: String, root_path: String, files: Vec<WsSourceFile>) {
-        *self.source_files.write() = (root.clone(), root_path.clone(), files.clone());
-        self.source_files_source.send_modify(|s| *s = (root, root_path, files));
-    }
-
-    /// Return a snapshot of the current source file metadata.
-    pub fn list_source_files(&self) -> (String, String, Vec<WsSourceFile>) {
-        self.source_files.read().clone()
     }
 
     /// Subscribe to video stream list updates (watch stream, delivers latest on connect).
@@ -833,13 +623,6 @@ impl Session {
             .ok();
     }
 
-    /// Broadcast a component-highlight request to all connected browsers.
-    pub fn broadcast_highlight(&self, name: String) {
-        self.broadcast
-            .send(WsServer::HighlightComponent(name))
-            .ok();
-    }
-
     /// Register a command sender for an sshx-browser gRPC stream.
     pub fn register_browser_cmd_sender(
         &self,
@@ -901,95 +684,6 @@ impl Session {
                 warn!(%vid, "failed to send browser input: {e}");
             }
         }
-    }
-
-    /// Apply a partial metadata update to a single source file in memory.
-    ///
-    /// Updates the matching entry (by path) and notifies WebSocket clients.
-    /// Returns the updated fields as a proto message to forward to the CLI.
-    pub fn update_source_file_metadata(
-        &self,
-        path: &str,
-        update: &crate::web::protocol::WsFileMetadataUpdate,
-    ) -> sshx_core::proto::UpdateFileMetadata {
-        let mut sf_lock = self.source_files.write();
-        let mut changed = false;
-        for file in &mut sf_lock.2 {
-            if file.path == path {
-                if let Some(ref ip) = update.image_path {
-                    file.image_path = ip.clone();
-                    changed = true;
-                }
-                if let Some(ref desc) = update.description {
-                    file.description = desc.clone();
-                    changed = true;
-                }
-                if let Some(w) = update.widget_w {
-                    file.widget_w = w;
-                    changed = true;
-                }
-                if let Some(h) = update.widget_h {
-                    file.widget_h = h;
-                    changed = true;
-                }
-                break;
-            }
-        }
-        if changed {
-            let updated = sf_lock.clone();
-            drop(sf_lock);
-            self.source_files_source.send_modify(|s| *s = updated);
-        }
-        sshx_core::proto::UpdateFileMetadata {
-            path: path.to_string(),
-            image_path: update.image_path.clone().unwrap_or_default(),
-            description: update.description.clone().unwrap_or_default(),
-            widget_w: update.widget_w.unwrap_or(0),
-            widget_h: update.widget_h.unwrap_or(0),
-        }
-    }
-
-    /// Return the current `image_path` for a source file by path, if any.
-    pub fn get_source_file_image_path(&self, path: &str) -> Option<String> {
-        let sf_lock = self.source_files.read();
-        sf_lock.2.iter().find(|f| f.path == path).and_then(|f| {
-            if f.image_path.is_empty() { None } else { Some(f.image_path.clone()) }
-        })
-    }
-
-    /// Subscribe to source file updates (watch stream, delivers latest on connect).
-    pub fn subscribe_source_files(&self) -> impl Stream<Item = (String, String, Vec<WsSourceFile>)> + Unpin {
-        WatchStream::new(self.source_files_source.subscribe())
-    }
-
-    /// Broadcast a Claude Code event to all connected WebSocket clients,
-    /// and store it in the ring buffer for later replay to reconnecting browsers.
-    pub fn send_claude_event(&self, event: WsClaudeEvent) {
-        {
-            let mut buf = self.claude_events.lock();
-            if buf.len() >= 200 {
-                buf.pop_front();
-            }
-            buf.push_back(event.clone());
-        }
-        self.broadcast.send(WsServer::ClaudeEvent(event)).ok();
-    }
-
-    /// Return a snapshot of all buffered Claude events for replay on connect.
-    pub fn list_claude_events(&self) -> Vec<WsClaudeEvent> {
-        self.claude_events.lock().iter().cloned().collect()
-    }
-
-    /// Request the CLI to capture and return a context snapshot.
-    ///
-    /// Enqueues a `ContextSnapshotRequest` gRPC message to the CLI.
-    pub fn request_context_snapshot(&self) {
-        self.update_tx.try_send(ServerMessage::ContextSnapshotRequest(bytes::Bytes::new())).ok();
-    }
-
-    /// Broadcast a received context snapshot to all connected WebSocket clients.
-    pub fn deliver_context_snapshot(&self, ansi: String) {
-        self.broadcast.send(WsServer::ContextSnapshot(ansi)).ok();
     }
 
     /// Subscribe to canvas widget updates (watch stream, delivers latest on connect).
@@ -1100,25 +794,6 @@ impl Session {
         Ok(())
     }
 
-    /// Replace the `kind` field of an existing widget and broadcast the update.
-    pub fn update_widget_kind(&self, id: Wid, kind: crate::web::protocol::WsWidgetKind) -> Result<()> {
-        {
-            let mut widgets = self.widgets.write();
-            let widget = widgets.get_mut(&id).context("widget not found")?;
-            widget.kind = kind.clone();
-        }
-        self.widget_source.send_modify(|s| {
-            if let Some(entry) = s.iter_mut().find(|(wid, _)| *wid == id) {
-                entry.1.kind = kind;
-            }
-        });
-        let updated = self.widgets.read().get(&id).cloned();
-        if let Some(widget) = updated {
-            self.broadcast.send(WsServer::WidgetDiff(id, Some(widget))).ok();
-        }
-        Ok(())
-    }
-
     /// Update an image widget's URL and name atomically.
     pub fn update_image_widget(&self, id: Wid, new_url: String, new_name: String) -> Result<()> {
         {
@@ -1142,48 +817,6 @@ impl Session {
             self.broadcast.send(WsServer::WidgetDiff(id, Some(widget))).ok();
         }
         Ok(())
-    }
-
-    /// Return true if a claudeFeed widget with the given instance_id already exists.
-    pub fn claude_feed_exists(&self, instance_id: &str) -> bool {
-        use crate::web::protocol::WsWidgetKind;
-        self.widgets.read().values().any(|w| {
-            matches!(&w.kind, WsWidgetKind::ClaudeFeed { instance_id: iid } if iid == instance_id)
-        })
-    }
-
-    /// Return the Claude session instance_id for a claudeFeed widget, if any.
-    pub fn get_widget_instance_id(&self, id: Wid) -> Option<String> {
-        use crate::web::protocol::WsWidgetKind;
-        self.widgets.read().get(&id).and_then(|w| {
-            if let WsWidgetKind::ClaudeFeed { instance_id } = &w.kind {
-                Some(instance_id.clone())
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Apply a bulk map of instanceId → name from CLI startup state.
-    /// Sets the name on any claudeFeed widget whose instanceId is in the map.
-    pub fn apply_widget_names(&self, names: &std::collections::HashMap<String, String>) {
-        use crate::web::protocol::WsWidgetKind;
-        let ids: Vec<(Wid, String)> = {
-            let widgets = self.widgets.read();
-            widgets
-                .iter()
-                .filter_map(|(wid, w)| {
-                    if let WsWidgetKind::ClaudeFeed { instance_id } = &w.kind {
-                        names.get(instance_id.as_str()).map(|n| (*wid, n.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        for (wid, name) in ids {
-            self.set_widget_name(wid, name).ok();
-        }
     }
 
     /// Remove a canvas widget by ID.
@@ -1217,13 +850,6 @@ impl Session {
     /// Returns the timestamp of the last backend client activity.
     pub fn last_accessed(&self) -> Instant {
         *self.last_accessed.lock()
-    }
-
-    /// Forward a describe-files request to the CLI client.
-    pub fn request_describe_files(&self, paths: Vec<String>) {
-        use sshx_core::proto::DescribeFilesRequest;
-        let msg = ServerMessage::DescribeFiles(DescribeFilesRequest { paths });
-        self.update_tx.try_send(msg).ok();
     }
 
     /// Access the sender of the client message channel for this session.
@@ -1330,6 +956,32 @@ impl Session {
     pub fn ide_available(&self) -> bool {
         self.ide_available
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set whether the connected CLI accepts file uploads.
+    pub fn set_uploads_available(&self, available: bool) {
+        self.uploads_available
+            .store(available, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Check if the connected CLI accepts file uploads.
+    pub fn uploads_available(&self) -> bool {
+        self.uploads_available
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Relay a file upload progress report from the CLI to the browsers.
+    ///
+    /// Upload IDs are random, so only the uploading browser acts on it.
+    pub fn deliver_upload_status(&self, status: sshx_core::proto::FileUploadStatus) {
+        self.broadcast
+            .send(WsServer::FileUploadStatus(
+                status.id,
+                status.received,
+                status.path,
+                status.error,
+            ))
+            .ok();
     }
 
     // --- IDE state sync methods ---

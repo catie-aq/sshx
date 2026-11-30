@@ -34,6 +34,9 @@
     purple: "#d8b4fe",
   };
 
+  /** Height of the top grip bar, in px. */
+  const GRIP_H = 14;
+
   $: colors = COLORS[note.color] ?? COLORS.yellow;
   $: noteW = note.w || 260;
   $: noteH = note.h || 0;
@@ -153,6 +156,18 @@
     }
   }
 
+  /** Top grip bar: drag the note right away, without selecting it first. */
+  function handleGripMousedown(event: MouseEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    if (editing) {
+      editing = false;
+      flushUpdate();
+    }
+    selected = true;
+    if (canWrite && !note.pinned) dispatch("startMove", event);
+  }
+
   function handleResizeMousedown(event: MouseEvent) {
     if (!canWrite || note.pinned) return;
     event.preventDefault();
@@ -232,16 +247,31 @@
     </div>
   {/if}
 
-  <!-- Body: TipTap rich text editor (entire note is the body) -->
+  <!-- Grip bar: drag handle -->
+  <div
+    class="grip-bar"
+    class:movable={canWrite && !note.pinned}
+    style:color={colors.text}
+    title={canWrite && !note.pinned ? "Drag to move" : undefined}
+    on:mousedown={handleGripMousedown}
+  >
+    <svg width="18" height="4" viewBox="0 0 18 4" class="opacity-40">
+      <circle cx="2" cy="2" r="1.2" fill="currentColor" />
+      <circle cx="9" cy="2" r="1.2" fill="currentColor" />
+      <circle cx="16" cy="2" r="1.2" fill="currentColor" />
+    </svg>
+  </div>
+
+  <!-- Body: TipTap rich text editor -->
   <!-- svelte-ignore a11y-click-events-have-key-events -->
   <div
     bind:this={editorEl}
-    class="note-body flex-1 p-3 overflow-y-auto"
+    class="note-body flex-1 px-3 pt-1.5 pb-3 overflow-y-auto"
     class:editing
     class:draggable={selected && !editing && canWrite && !note.pinned}
     style:color={colors.text}
     style:font-family={fontFamily}
-    style:min-height={noteH ? `${noteH}px` : "120px"}
+    style:min-height={noteH ? `${Math.max(noteH - GRIP_H, 0)}px` : "106px"}
     on:mousedown={handleBodyMousedown}
     on:click={handleBodyClick}
   />
@@ -251,9 +281,11 @@
     <!-- svelte-ignore a11y-no-static-element-interactions -->
     <div
       class="resize-handle"
+      style:color={colors.text}
+      title="Drag to resize"
       on:mousedown={handleResizeMousedown}
     >
-      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" class="opacity-40">
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" class="opacity-50">
         <line x1="9" y1="1" x2="1" y2="9" stroke="currentColor" stroke-width="1"/>
         <line x1="9" y1="4" x2="4" y2="9" stroke="currentColor" stroke-width="1"/>
         <line x1="9" y1="7" x2="7" y2="9" stroke="currentColor" stroke-width="1"/>
@@ -401,11 +433,34 @@
   .note-body :global(h2) { font-size: 1.1em; font-weight: 700; margin-bottom: 0.25em; }
   .note-body :global(h3) { font-size: 1em; font-weight: 600; margin-bottom: 0.2em; }
 
+  .grip-bar {
+    @apply flex items-center justify-center flex-shrink-0 rounded-t-lg;
+    height: 14px;
+    background: rgba(0, 0, 0, 0.06);
+  }
+
+  .grip-bar.movable {
+    cursor: grab;
+  }
+
+  .grip-bar.movable:hover {
+    background: rgba(0, 0, 0, 0.1);
+  }
+
+  .grip-bar.movable:active {
+    cursor: grabbing;
+  }
+
   .resize-handle {
     position: absolute;
     bottom: 2px;
     right: 2px;
     cursor: nwse-resize;
     padding: 2px;
+    line-height: 0;
+  }
+
+  .resize-handle:hover svg {
+    opacity: 0.9;
   }
 </style>

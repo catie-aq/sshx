@@ -92,7 +92,7 @@ pub struct ClientSocket {
     pub users: BTreeMap<Uid, WsUser>,
     pub shells: BTreeMap<Sid, WsWinsize>,
     pub data: HashMap<Sid, String>,
-    pub messages: Vec<(Uid, String, String)>,
+
     pub errors: Vec<String>,
 
     // IDE fields
@@ -109,7 +109,10 @@ pub struct ClientSocket {
     pub browser_control: HashMap<Vid, Option<Uid>>,
 
     // Context snapshot
-    pub context_snapshots: Vec<String>,
+
+
+    // File uploads: (id, received, path, error)
+    pub upload_statuses: Vec<(u32, u64, String, String)>,
 }
 
 impl ClientSocket {
@@ -126,7 +129,6 @@ impl ClientSocket {
             users: BTreeMap::new(),
             shells: BTreeMap::new(),
             data: HashMap::new(),
-            messages: Vec::new(),
             errors: Vec::new(),
             ide_available: false,
             widgets: HashMap::new(),
@@ -137,7 +139,7 @@ impl ClientSocket {
             rtc_ice_candidates: Vec::new(),
             ice_servers: Vec::new(),
             browser_control: HashMap::new(),
-            context_snapshots: Vec::new(),
+            upload_statuses: Vec::new(),
         };
         this.authenticate().await;
         Ok(this)
@@ -211,9 +213,6 @@ impl ClientSocket {
                             value.push_str(std::str::from_utf8(&plaintext).unwrap());
                         }
                     }
-                    WsServer::Hear(id, name, msg) => {
-                        self.messages.push((id, name, msg));
-                    }
                     WsServer::ShellLatency(_) => {}
                     WsServer::Pong(_) => {}
                     WsServer::Error(err) => self.errors.push(err),
@@ -255,8 +254,8 @@ impl ClientSocket {
                     WsServer::BrowserControlStatus(vid, uid) => {
                         self.browser_control.insert(vid, uid);
                     }
-                    WsServer::ContextSnapshot(text) => {
-                        self.context_snapshots.push(text);
+                    WsServer::FileUploadStatus(id, received, path, error) => {
+                        self.upload_statuses.push((id, received, path, error));
                     }
                     _ => {} // ignore other message types in tests
                 }

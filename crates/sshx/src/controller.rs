@@ -7,7 +7,8 @@ use std::pin::pin;
 use anyhow::{Context, Result};
 use sshx_core::proto::{
     client_update::ClientMessage, server_update::ServerMessage,
-    sshx_service_client::SshxServiceClient, ClientUpdate, CloseRequest, NewShell, OpenRequest,
+    sshx_service_client::SshxServiceClient, ClientUpdate, CloseRequest, FileChunk, NewShell,
+    OpenRequest,
 };
 use sshx_core::{rand_alphanumeric, Sid};
 use tokio::sync::mpsc;
@@ -21,7 +22,8 @@ use crate::encrypt::Encrypt;
 use crate::ide::{self, IdeManager, IdeSyncHandle};
 use crate::runner::{Runner, ShellData};
 use crate::tunnel::HttpTunnel;
-use crate::workspace::{spawn_context_snapshot, spawn_describe_files, spawn_save_image_file, spawn_update_file_metadata, spawn_update_widget_name};
+use crate::upload::spawn_upload_task;
+use crate::images::spawn_save_image_file;
 
 /// Interval for sending empty heartbeat messages to the server.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -67,6 +69,11 @@ pub struct Controller {
     ide_managers: HashMap<u32, IdeManager>,
     /// IDE sync server handle for the sshx-collab extension.
     ide_sync: Option<IdeSyncHandle>,
+
+    /// Directory where files uploaded from the browser are saved.
+    upload_dir: PathBuf,
+    /// Channel to the task that writes uploaded files to disk.
+    upload_tx: mpsc::Sender<FileChunk>,
 }
 
 impl Controller {
@@ -167,6 +174,15 @@ impl Controller {
             None
         };
 
+        // Files dropped onto the canvas land in `<session dir>/uploads`, or in a
+        // per-session temporary directory when persistence is disabled.
+        let upload_dir = match &session_dir {
+            Some(dir) => dir.join("uploads"),
+            None => std::env::temp_dir().join(format!("sshx-uploads-{}", resp.name)),
+        };
+        let upload_dir = std::path::absolute(&upload_dir).unwrap_or(upload_dir);
+        let upload_tx = spawn_upload_task(upload_dir.clone(), encrypt.clone(), output_tx.clone());
+
         Ok(Self {
             origin: origin.into(),
             runner,
@@ -185,6 +201,8 @@ impl Controller {
             http_tunnels: HashMap::new(),
             ide_managers: HashMap::new(),
             ide_sync,
+            upload_dir,
+            upload_tx,
         })
     }
 
@@ -217,6 +235,11 @@ impl Controller {
         self.write_url.as_deref()
     }
 
+    /// Returns the directory where files uploaded from the browser are saved.
+    pub fn upload_dir(&self) -> &std::path::Path {
+        &self.upload_dir
+    }
+
     /// Returns the encryption key for this session, hidden from the server.
     pub fn encryption_key(&self) -> &str {
         &self.encryption_key
@@ -244,11 +267,13 @@ impl Controller {
     async fn try_channel(&mut self) -> Result<()> {
         let (tx, rx) = mpsc::channel(16);
 
-        let hello = if self.openvscode_bin.is_some() {
-            ClientMessage::Hello(format!("{},{},ide", self.name, self.token))
-        } else {
-            ClientMessage::Hello(format!("{},{}", self.name, self.token))
-        };
+        // "name,token" followed by capability flags.
+        let mut hello = format!("{},{}", self.name, self.token);
+        if self.openvscode_bin.is_some() {
+            hello.push_str(",ide");
+        }
+        hello.push_str(",upload");
+        let hello = ClientMessage::Hello(hello);
         send_msg(&tx, hello).await?;
 
         let mut client = Self::connect(&self.origin).await?;
@@ -324,21 +349,6 @@ impl Controller {
                     // Echo back the timestamp, for stateless latency measurement.
                     send_msg(&tx, ClientMessage::Pong(ts)).await?;
                 }
-                ServerMessage::DescribeFiles(req) => {
-                    spawn_describe_files(req.paths);
-                }
-                ServerMessage::UpdateFileMetadata(meta) => {
-                    spawn_update_file_metadata(
-                        meta.path,
-                        meta.image_path,
-                        meta.description,
-                        meta.widget_w,
-                        meta.widget_h,
-                    );
-                }
-                ServerMessage::SetWidgetName(req) => {
-                    spawn_update_widget_name(req.instance_id, req.name);
-                }
                 ServerMessage::ImageFile(img) => {
                     spawn_save_image_file(img.name, img.data.to_vec(), img.old_name);
                 }
@@ -387,8 +397,9 @@ impl Controller {
                         tunnel.handle_ws_frame(frame.clone()).await;
                     }
                 }
-                ServerMessage::ContextSnapshotRequest(_) => {
-                    spawn_context_snapshot(self.output_tx.clone());
+                ServerMessage::FileChunk(chunk) => {
+                    // Applies backpressure while the upload task writes to disk.
+                    self.upload_tx.send(chunk).await.ok();
                 }
             }
         }

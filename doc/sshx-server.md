@@ -178,7 +178,7 @@ struct State {
 | `WsSourceFile` | File metadata (path, kind, imports, exports, description, content preview) |
 | `WsFileMetadataUpdate` | Partial file metadata patch |
 | `WsClaudeEvent` | Claude Code transcript event |
-| `WsWidgetKind` | FileTree \| FileCard \| GraphView \| ClaudeFeed \| Image \| AppOverlay \| IdeEditor |
+| `WsWidgetKind` | Image \| IdeEditor |
 | `WsWidget` | Canvas widget (x, y, w, h, kind, collapsed, name) |
 | `WsVideoStream` | Screen share / browser stream (owner, label, is_browser, position, size) |
 | `WsIceServer` | STUN/TURN config |

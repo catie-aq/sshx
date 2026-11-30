@@ -14,11 +14,7 @@
 
   const items: MenuItem[] = [
     { type: "item", label: "Nouveau terminal", key: "new-terminal" },
-    { type: "item", label: "Nouveau texte",    key: "new-text" },
-    { type: "item", label: "Nouvelle note",    key: "new-note" },
-    { type: "separator" },
-    { type: "item", label: "Open file",        key: "open-file" },
-    { type: "item", label: "Toggle file tree", key: "toggle-file-tree" },
+    { type: "item", label: "Nouvelle note",    key: "new-note", shortcut: "N" },
   ];
 
   let menuEl: HTMLDivElement;
