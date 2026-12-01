@@ -125,6 +125,7 @@ WebSocket messages are serialized with **CBOR-X** (binary, compact). Close code 
 | `crates/sshx/src/controller.rs` | gRPC client, reconnect logic, heartbeat |
 | `crates/sshx/src/runner.rs` | Terminal I/O streaming, rolling buffer |
 | `crates/sshx/src/upload.rs` | Reassembles uploaded files into `.sshx/uploads/` |
+| `crates/sshx/src/session_file.rs` | Crash-safe `.sshx/session.json` (atomic writes, backups, lock) |
 
 ### Frontend UI
 | File | Role |
@@ -309,6 +310,15 @@ Slides, freehand drawing, text blocks (and the selection / undo / copy-paste tha
 - **Screen sharing is hidden, not deleted**: the toolbar button is behind `SCREEN_SHARE_ENABLED = false` in `Toolbar.svelte`; the WebRTC code in `Session.svelte`, `ScreenShareWidget.svelte`, the server relay and `sshx-media` / `sshx-browser` are kept.
 
 ---
+
+## Canvas Persistence (`.sshx/session.json`)
+
+The server keeps sessions in memory only; the canvas survives through the CLI, which writes every snapshot the server sends (every 30 s and after `sync_now`) to `.sshx/session.json` in its working directory and sends it back as `restore_snapshot` at the next launch. `session_file.rs` keeps that file from being lost:
+
+- **Atomic writes**: `session.json.tmp` + fsync + rename, so a client killed mid-write (an update) never leaves an empty or truncated file.
+- **Backups per launch**: at startup a non-empty `session.json` is copied to `session.json.1` (older ones shift to `.2`, `.3`; identical content and empty canvases are not backed up).
+- **Fallback on load**: an empty or invalid `session.json` is skipped for the newest valid backup, with a warning. Restoring an old canvas by hand = copy `session.json.N` over `session.json` with the client stopped.
+- **One writer per folder**: advisory lock on `.sshx/lock`. A second client in the same folder restores the canvas but never saves (warning at startup). Clients before 0.5.3 don't take the lock.
 
 ## File Upload (drag-and-drop) — Implementation Notes
 

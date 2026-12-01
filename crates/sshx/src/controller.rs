@@ -16,7 +16,7 @@ use tokio::task;
 use tokio::time::{self, Duration, Instant, MissedTickBehavior};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use tonic::transport::Channel;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::encrypt::Encrypt;
 use crate::ide::{self, IdeManager, IdeSyncHandle};
@@ -24,6 +24,7 @@ use crate::runner::{Runner, ShellData};
 use crate::tunnel::HttpTunnel;
 use crate::upload::spawn_upload_task;
 use crate::images::spawn_save_image_file;
+use crate::session_file::SessionFile;
 
 /// Interval for sending empty heartbeat messages to the server.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -33,9 +34,6 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Default directory name for session state persistence.
 pub const SESSION_DIR: &str = ".sshx";
-
-/// Filename for the session state JSON.
-const SESSION_FILE: &str = "session.json";
 
 /// Handles a single session's communication with the remote server.
 pub struct Controller {
@@ -49,8 +47,8 @@ pub struct Controller {
     url: String,
     write_url: Option<String>,
 
-    /// Path to the session state directory, or None to disable persistence.
-    session_dir: Option<PathBuf>,
+    /// Writer of `<session dir>/session.json`, or None to disable persistence.
+    session_file: Option<SessionFile>,
 
     /// Channels with backpressure routing messages to each shell task.
     shells_tx: HashMap<Sid, mpsc::Sender<ShellData>>,
@@ -121,26 +119,10 @@ impl Controller {
             None
         };
 
-        // Load existing session snapshot for restore.
-        let restore_snapshot = if let Some(ref dir) = session_dir {
-            let session_file = dir.join(SESSION_FILE);
-            if session_file.exists() {
-                match tokio::fs::read(&session_file).await {
-                    Ok(data) => {
-                        info!("restoring session from {}", session_file.display());
-                        Some(data)
-                    }
-                    Err(e) => {
-                        warn!("failed to read session file: {e}");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        // Load existing session snapshot for restore (falls back to a backup
+        // when `session.json` is damaged).
+        let session_file = session_dir.clone().map(SessionFile::open);
+        let restore_snapshot = session_file.as_ref().and_then(SessionFile::load);
 
         let req = OpenRequest {
             origin: origin.into(),
@@ -192,7 +174,7 @@ impl Controller {
             token: resp.token,
             url: resp.url,
             write_url,
-            session_dir,
+            session_file,
             shells_tx: HashMap::new(),
             output_tx,
             output_rx,
@@ -353,7 +335,9 @@ impl Controller {
                     spawn_save_image_file(img.name, img.data.to_vec(), img.old_name);
                 }
                 ServerMessage::SessionSnapshot(bytes) => {
-                    self.save_session_snapshot(&bytes).await;
+                    if let Some(file) = &self.session_file {
+                        file.save(bytes.to_vec()).await;
+                    }
                 }
                 ServerMessage::Error(err) => {
                     error!(?err, "error received from server");
@@ -402,24 +386,6 @@ impl Controller {
                     self.upload_tx.send(chunk).await.ok();
                 }
             }
-        }
-    }
-
-    /// Save a session snapshot to `<session_dir>/session.json`.
-    async fn save_session_snapshot(&self, data: &[u8]) {
-        let dir = match &self.session_dir {
-            Some(d) => d,
-            None => return, // Persistence disabled.
-        };
-        if let Err(e) = tokio::fs::create_dir_all(dir).await {
-            warn!("failed to create session dir: {e}");
-            return;
-        }
-        let path = dir.join(SESSION_FILE);
-        if let Err(e) = tokio::fs::write(&path, data).await {
-            warn!("failed to write session file: {e}");
-        } else {
-            debug!("saved session snapshot to {}", path.display());
         }
     }
 
