@@ -10,3 +10,6 @@
 
 .local/openvscode-server*
 /releases
+
+# Livrables internes CATIE : hors du dépôt public
+doc/livrables/
