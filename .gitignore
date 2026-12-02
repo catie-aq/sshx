@@ -13,3 +13,7 @@
 
 # Livrables internes CATIE : hors du dépôt public
 doc/livrables/
+
+# Secrets (API keys) never go in the repo
+*.secret
+.openrouter-key
