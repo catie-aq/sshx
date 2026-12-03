@@ -52,7 +52,7 @@ administrator only sees metadata.
 | **Offscreen browser** — `sshx-browser` runs Chromium in Xvfb, streams VP8 and accepts remote keyboard/mouse. Out of the current feature set. | disabled | code kept, `--with-browser` ignored (`WITH_BROWSER_ENABLED` in `crates/sshx/src/main.rs`) |
 | **File upload by drag-and-drop** — drop files from the desktop onto the page: they are saved on the host in `.sshx/uploads/` (end-to-end encrypted, streamed in chunks with a progress panel). Dropped onto a terminal, the saved path is typed into it, ready for Claude or a shell command; images dropped on the canvas become image widgets, as when pasted. | working | drag files onto the canvas or a terminal (write access needed) |
 | **Mobile support** — reworked touch gestures, toolbar and terminals for small screens. | working | open the URL on a phone |
-| **Session persistence** — widgets and notes survive restarts. | working | automatic |
+| **Session persistence** — widgets and notes survive restarts, and so does the link: a restarted client, or a restarted server, brings the session back under the same URL. | working | automatic; `sshx --new-link` for a new URL |
 | **Custom session slugs** — readable URLs (`/s/<slug>`). | working | `--slug <name>` |
 | **Administration & sharing** — `/api/sessions` behind an admin token (constant-time check) and a `/sessions` page listing sessions, users and shells; **Share** button copying the session URL. | working | `sshx-server --admin-token <secret>` (or `SSHX_ADMIN_TOKEN`) |
 | **Self-update** — `sshx update` installs the latest client published by the server it points to; a background check runs at most hourly. | working | `sshx update [--check] [--force]`, opt out with `--no-auto-update` |

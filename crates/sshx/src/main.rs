@@ -51,6 +51,12 @@ struct Args {
     #[clap(long)]
     slug: Option<String>,
 
+    /// Start under a new link. Otherwise the session comes back under the link
+    /// saved in .sshx/link.json, so a URL handed out keeps working across restarts
+    /// of sshx and of its server — and keeps giving access until this is used.
+    #[clap(long)]
+    new_link: bool,
+
     /// Enable read-only access mode — generates separate URLs for viewers
     /// and editors.
     #[clap(long)]
@@ -272,13 +278,18 @@ async fn run_session(args: Args) -> Result<()> {
         None
     };
 
+    let session_dir = std::path::PathBuf::from(sshx::controller::SESSION_DIR);
+    if args.new_link {
+        sshx::controller::forget_link(&session_dir)?;
+    }
+
     let mut controller =
         Controller::new(
             &args.server,
             &name,
             runner,
             args.enable_readers,
-            Some(std::path::PathBuf::from(sshx::controller::SESSION_DIR)),
+            Some(session_dir),
             openvscode_bin,
             workspace_root,
             args.slug,

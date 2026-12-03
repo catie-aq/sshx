@@ -288,9 +288,42 @@ Panels that are **not** on the canvas (upload progress, network info, settings) 
 
 ---
 
+## Stable Links
+
+A session keeps its URL across restarts of the client **and** of the server
+(`crates/sshx/src/controller.rs`).
+
+- **Saved link**: `.sshx/link.json` (mode 0600) holds the server, the session name, the token
+  the server signed for it and the key of the URL fragment (plus the write password with
+  `--enable-readers`). At start the client reuses them: same key, `custom_name` = saved name.
+  Ignored when made for another server, another `--slug` or another readers mode.
+- **Client restarted** (killed: the server still holds the session) → `open` answers
+  `AlreadyExists`; the client `close`s it with the saved token (HMAC of the name with the
+  server secret, so only its owner can) and opens it again, restored from `session.json`.
+- **Server restarted, or the client disconnected longer than `DISCONNECTED_SESSION_EXPIRY`
+  (5 min)** → `channel` answers `NotFound`. `Controller::reopen` opens it again under the
+  same name with the same key and the last snapshot, clears the dead shells (the restored
+  session asks for new ones where they were) and logs `session re-opened ➜ Link: <url>`.
+  Before this, 0.5.x clients looped on "session not found" for ever and the link stayed dead.
+- **The token outlives a server restart only if the secret does**: run `sshx-server` with
+  `--secret` / `SSHX_SECRET`. With a random secret the name is still free after a restart
+  (the session is gone), so re-opening works too — but a client restart against a server
+  that still holds the session could not prove ownership: it then gets a new link.
+- **New link** only when the name is refused (`AlreadyExists` / `InvalidArgument` /
+  `Unauthenticated`); it is saved and logged with `Link:` like the first one, so whatever reads
+  the journal (Plati's sshx link probe) picks it up. A server unreachable or failing is
+  retried, never answered with a new link.
+- **One owner per directory**: `.sshx/link.json.lock` is held (`File::try_lock`) for the
+  life of the process. A second sshx in the same directory — run by hand next to the
+  service — gets a link of its own and leaves the saved one alone.
+- `sshx --new-link` forgets the saved link (refused while another sshx owns it). A link
+  handed out keeps giving access until then: that is the price of stability.
+- Tests: `crates/sshx-server/tests/stable_link.rs`.
+
 ## Security Notes
 
-- Encryption key is in the **URL fragment** — never logged or sent to server
+- Encryption key is in the **URL fragment** — never sent to the server; the client prints it
+  in its `Link:` line and keeps it in `.sshx/link.json` (0600) for stable links
 - Server stores only encrypted ciphertext
 - `encrypted_zeros` is the authentication proof (client has the key)
 - Use **constant-time comparison** for all security-sensitive checks (see `socket.rs`)
