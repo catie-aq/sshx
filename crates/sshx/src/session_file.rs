@@ -14,18 +14,51 @@
 //! - **Fallback on load**: an empty, truncated or unreadable `session.json` is
 //!   skipped in favour of the newest valid backup, with a warning, instead of
 //!   starting a blank canvas that would then overwrite everything.
-//! - **One writer per folder**: an advisory lock on `<session dir>/lock`. A
+//! - **One owner per folder**: an advisory lock on `<session dir>/lock`. A
 //!   second client started in the same folder restores the canvas but does not
-//!   save it, so two sessions cannot overwrite each other's file.
+//!   save it, and gets a link of its own, so two sessions cannot overwrite each
+//!   other's file or take each other's link.
+//!
+//! The owner also keeps the session's link in `link.json` (mode 0600: it holds
+//! the encryption key), so a restarted client comes back under the same URL.
+//! The folder gets a `.gitignore` of `*`, so neither file is committed by
+//! accident when sshx runs at the root of a repository.
 
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 /// Filename for the session state JSON.
 pub const SESSION_FILE: &str = "session.json";
+
+/// Filename for the session's link (name, token, key), kept so that a restarted
+/// client comes back under the same URL. Deleting it (`sshx --new-link`) gives a
+/// new one.
+pub const LINK_FILE: &str = "link.json";
+
+/// Lock file making one client the owner of the folder.
+const LOCK_FILE: &str = "lock";
+
+/// What a client needs to come back under the same link: the session name and
+/// the token the server signed for it, and the key in the URL fragment, which
+/// the server never sees.
+#[derive(Serialize, Deserialize)]
+pub struct SavedLink {
+    /// Server the session lives on: a link is not reused on another one.
+    pub server: String,
+    /// Session name, the last part of the URL path.
+    pub name: String,
+    /// HMAC of the name signed by the server, proof of ownership.
+    pub token: String,
+    /// Encryption key, the URL fragment.
+    pub key: String,
+    /// Write password, with `--enable-readers`.
+    #[serde(default)]
+    pub write_password: Option<String>,
+}
 
 /// Number of `session.json.N` backups kept.
 const BACKUPS: usize = 3;
@@ -44,13 +77,14 @@ impl SessionFile {
             warn!("failed to create session dir {}: {e}", dir.display());
             return Self { dir, lock: None };
         }
-        let lock = match File::create(dir.join("lock")) {
+        ignore_in_git(&dir);
+        let lock = match File::create(dir.join(LOCK_FILE)) {
             Ok(file) => match file.try_lock() {
                 Ok(()) => Some(file),
                 Err(fs::TryLockError::WouldBlock) => {
                     warn!(
-                        "another sshx is already saving its canvas in {}: this session \
-                         restores it but will not save its own changes there",
+                        "another sshx is already running in {}: this session gets a link \
+                         of its own and restores the canvas, but will not save it there",
                         dir.display()
                     );
                     None
@@ -71,6 +105,11 @@ impl SessionFile {
             store.rotate_backups();
         }
         store
+    }
+
+    /// Whether this client owns the folder: it saves the canvas and the link.
+    pub fn is_owner(&self) -> bool {
+        self.lock.is_some()
     }
 
     fn path(&self, backup: usize) -> PathBuf {
@@ -130,7 +169,7 @@ impl SessionFile {
                 }
             }
         }
-        if let Err(e) = write_atomic(&self.path(1), &data) {
+        if let Err(e) = write_atomic(&self.path(1), &data, false) {
             warn!("failed to back up {}: {e}", main.display());
         } else {
             debug!("backed up {} to {}", main.display(), self.path(1).display());
@@ -145,7 +184,7 @@ impl SessionFile {
         let path = self.path(0);
         let result = tokio::task::spawn_blocking({
             let path = path.clone();
-            move || write_atomic(&path, &data)
+            move || write_atomic(&path, &data, false)
         })
         .await;
         match result {
@@ -154,17 +193,110 @@ impl SessionFile {
             Err(e) => warn!("failed to write session file: {e}"),
         }
     }
+
+    /// The saved link, if this client owns the folder and the link fits this run:
+    /// same server, same `--slug` if one was given, and the same read-only mode
+    /// (a write password is part of the link).
+    pub fn load_link(
+        &self,
+        origin: &str,
+        enable_readers: bool,
+        slug: Option<&str>,
+    ) -> Option<SavedLink> {
+        if !self.is_owner() {
+            return None;
+        }
+        let path = self.dir.join(LINK_FILE);
+        let data = fs::read(&path).ok()?;
+        let link: SavedLink = match serde_json::from_slice(&data) {
+            Ok(link) => link,
+            Err(e) => {
+                warn!("ignoring {}: {e}", path.display());
+                return None;
+            }
+        };
+        if link.server != origin
+            || slug.is_some_and(|slug| slug != link.name)
+            || enable_readers != link.write_password.is_some()
+            || link.key.is_empty()
+        {
+            info!("not reusing the saved link: it was made for another server or other options");
+            return None;
+        }
+        Some(link)
+    }
+
+    /// Keep the link for the next start (mode 0600: the key opens the session).
+    pub async fn save_link(&self, link: SavedLink) {
+        if !self.is_owner() {
+            return;
+        }
+        let path = self.dir.join(LINK_FILE);
+        let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            write_atomic(&path, &serde_json::to_vec(&link)?, true)
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!("failed to save the session link: {e}"),
+            Err(e) => warn!("failed to save the session link: {e}"),
+        }
+    }
+}
+
+/// Forget the saved link, so the next session starts under a new one
+/// (`--new-link`). Refused while another sshx owns the folder — the sshx
+/// service, when run by hand next to it: that one would go on using it.
+pub fn forget_link(dir: &Path) -> anyhow::Result<()> {
+    let link = dir.join(LINK_FILE);
+    if !link.exists() {
+        return Ok(());
+    }
+    let lock = File::create(dir.join(LOCK_FILE))?;
+    if let Err(fs::TryLockError::WouldBlock) = lock.try_lock() {
+        anyhow::bail!(
+            "another sshx running in {} owns the saved link (the sshx service?): stop it, \
+             or run this one elsewhere",
+            std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned()).display()
+        );
+    }
+    match fs::remove_file(link) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Write `<dir>/.gitignore` = `*` if the folder has none, so the key in
+/// `link.json` and the canvas are never committed with the project.
+fn ignore_in_git(dir: &Path) {
+    let path = dir.join(".gitignore");
+    if !path.exists() {
+        if let Err(e) = fs::write(&path, "# Written by sshx: session state, link and key\n*\n") {
+            debug!("could not write {}: {e}", path.display());
+        }
+    }
 }
 
 /// Write `data` to a temporary file next to `path`, flush it, then rename it
 /// over `path`, so readers see either the old or the new file, never a mix.
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// `private` files are readable by their owner only.
+fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     {
         use std::io::Write;
-        let mut file = File::create(&tmp)?;
+        // A leftover temporary file would keep its old mode.
+        let _ = fs::remove_file(&tmp);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
     }
@@ -254,6 +386,40 @@ mod tests {
         fs::write(&main, EMPTY).unwrap();
         drop(store(tmp.path()));
         assert_eq!(fs::read(tmp.path().join("session.json.1")).unwrap(), FULL2);
+    }
+
+    #[tokio::test]
+    async fn link_is_private_ignored_by_git_and_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = || SavedLink {
+            server: "http://s".into(),
+            name: "abc".into(),
+            token: "t".into(),
+            key: "k".into(),
+            write_password: None,
+        };
+        let first = store(tmp.path());
+        first.save_link(link()).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(tmp.path().join(LINK_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(fs::read_to_string(tmp.path().join(".gitignore")).unwrap().contains('*'));
+        assert_eq!(first.load_link("http://s", false, None).unwrap().name, "abc");
+        assert!(first.load_link("http://other", false, None).is_none());
+        assert!(first.load_link("http://s", true, None).is_none());
+        assert!(first.load_link("http://s", false, Some("xyz")).is_none());
+
+        // A second client neither reads nor forgets the link.
+        let second = store(tmp.path());
+        assert!(second.load_link("http://s", false, None).is_none());
+        assert!(forget_link(tmp.path()).is_err());
+        drop(second);
+        drop(first);
+        forget_link(tmp.path()).unwrap();
+        assert!(!tmp.path().join(LINK_FILE).exists());
     }
 
     #[tokio::test]

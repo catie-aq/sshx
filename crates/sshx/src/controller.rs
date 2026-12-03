@@ -1,6 +1,6 @@
 //! Network gRPC client allowing server control of terminals.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::pin;
 
@@ -8,15 +8,15 @@ use anyhow::{Context, Result};
 use sshx_core::proto::{
     client_update::ClientMessage, server_update::ServerMessage,
     sshx_service_client::SshxServiceClient, ClientUpdate, CloseRequest, FileChunk, NewShell,
-    OpenRequest,
+    OpenRequest, OpenResponse,
 };
 use sshx_core::{rand_alphanumeric, Sid};
 use tokio::sync::mpsc;
 use tokio::task;
 use tokio::time::{self, Duration, Instant, MissedTickBehavior};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
-use tonic::transport::Channel;
-use tracing::{debug, error, warn};
+use tonic::{transport::Channel, Code};
+use tracing::{debug, error, info, warn};
 
 use crate::encrypt::Encrypt;
 use crate::ide::{self, IdeManager, IdeSyncHandle};
@@ -24,7 +24,7 @@ use crate::runner::{Runner, ShellData};
 use crate::tunnel::HttpTunnel;
 use crate::upload::spawn_upload_task;
 use crate::images::spawn_save_image_file;
-use crate::session_file::SessionFile;
+use crate::session_file::{SavedLink, SessionFile};
 
 /// Interval for sending empty heartbeat messages to the server.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -46,8 +46,19 @@ pub struct Controller {
     token: String,
     url: String,
     write_url: Option<String>,
+    write_password: Option<String>,
+    /// The request that opened the session, to open it again under the same name when the
+    /// server has forgotten it (restart, or disconnected longer than its expiry).
+    open_request: OpenRequest,
+    /// A name given with `--slug`: never replaced by a random one.
+    slug_requested: bool,
+    /// Shells of a session the server forgot: their tasks are ending, and what they
+    /// still send must not reach a new shell that the re-opened session numbered alike.
+    abandoned_shells: HashSet<u32>,
 
-    /// Writer of `<session dir>/session.json`, or None to disable persistence.
+    /// Owner of `<session dir>/session.json` and `link.json`, or None to disable
+    /// persistence. A second sshx in the same directory neither saves the canvas nor
+    /// reuses the link, so the two never take each other's session.
     session_file: Option<SessionFile>,
 
     /// Channels with backpressure routing messages to each shell task.
@@ -78,7 +89,9 @@ impl Controller {
     /// Construct a new controller, connecting to the remote server.
     ///
     /// If `session_dir` is `Some`, the controller will load/save session state
-    /// from `<session_dir>/session.json`. Pass `None` to disable persistence.
+    /// from `<session_dir>/session.json`, and keep its link in
+    /// `<session_dir>/link.json`: a client started again comes back under the same
+    /// URL. Pass `None` to disable persistence.
     ///
     /// If `openvscode_bin` is `Some`, the controller can start an OpenVSCode
     /// Server and tunnel its HTTP traffic through gRPC.
@@ -93,7 +106,15 @@ impl Controller {
         custom_name: Option<String>,
     ) -> Result<Self> {
         debug!(%origin, "connecting to server");
-        let encryption_key = rand_alphanumeric(14); // 83.3 bits of entropy
+        let slug_requested = custom_name.is_some();
+        let session_file = session_dir.clone().map(SessionFile::open);
+        let saved = session_file
+            .as_ref()
+            .and_then(|file| file.load_link(origin, enable_readers, custom_name.as_deref()));
+        let encryption_key = match &saved {
+            Some(link) => link.key.clone(),
+            None => rand_alphanumeric(14), // 83.3 bits of entropy
+        };
 
         let kdf_task = {
             let encryption_key = encryption_key.clone();
@@ -101,7 +122,10 @@ impl Controller {
         };
 
         let (write_password, kdf_write_password_task) = if enable_readers {
-            let write_password = rand_alphanumeric(14); // 83.3 bits of entropy
+            let write_password = match saved.as_ref().and_then(|link| link.write_password.clone()) {
+                Some(password) => password,
+                None => rand_alphanumeric(14), // 83.3 bits of entropy
+            };
             let task = {
                 let write_password = write_password.clone();
                 task::spawn_blocking(move || Encrypt::new(&write_password))
@@ -119,27 +143,31 @@ impl Controller {
             None
         };
 
-        // Load existing session snapshot for restore (falls back to a backup
-        // when `session.json` is damaged).
-        let session_file = session_dir.clone().map(SessionFile::open);
         let restore_snapshot = session_file.as_ref().and_then(SessionFile::load);
 
-        let req = OpenRequest {
+        let mut req = OpenRequest {
             origin: origin.into(),
             encrypted_zeros: encrypt.zeros().into(),
             name: name.into(),
             write_password_hash,
-            restore_snapshot: restore_snapshot.map(Into::into),
-            custom_name,
+            restore_snapshot: None,
+            custom_name: custom_name.or_else(|| saved.as_ref().map(|link| link.name.clone())),
         };
-        let mut resp = client.open(req).await?.into_inner();
+        let open_request = req.clone();
+        req.restore_snapshot = restore_snapshot.map(Into::into);
+        // A saved link may be taken back from the server (it still holds the session
+        // this client had before it was restarted) or, failing that, replaced by a new
+        // one. A --slug asked for on the command line is never silently replaced.
+        let reclaim = saved
+            .as_ref()
+            .map(|link| (link.name.clone(), link.token.clone()));
+        let fallback = saved.is_some() && !slug_requested;
+        let mut resp = open_session(&mut client, req, reclaim, fallback).await?;
         resp.url = resp.url + "#" + &encryption_key;
 
-        let write_url = if let Some(write_password) = write_password {
-            Some(resp.url.clone() + "," + &write_password)
-        } else {
-            None
-        };
+        let write_url = write_password
+            .as_ref()
+            .map(|write_password| resp.url.clone() + "," + write_password);
 
         let (output_tx, output_rx) = mpsc::channel(64);
 
@@ -165,7 +193,7 @@ impl Controller {
         let upload_dir = std::path::absolute(&upload_dir).unwrap_or(upload_dir);
         let upload_tx = spawn_upload_task(upload_dir.clone(), encrypt.clone(), output_tx.clone());
 
-        Ok(Self {
+        let controller = Self {
             origin: origin.into(),
             runner,
             encrypt,
@@ -174,6 +202,10 @@ impl Controller {
             token: resp.token,
             url: resp.url,
             write_url,
+            write_password,
+            open_request,
+            slug_requested,
+            abandoned_shells: HashSet::new(),
             session_file,
             shells_tx: HashMap::new(),
             output_tx,
@@ -185,7 +217,71 @@ impl Controller {
             ide_sync,
             upload_dir,
             upload_tx,
+        };
+        controller.save_link().await;
+        Ok(controller)
+    }
+
+    /// The server no longer knows this session: it was restarted, or this client was
+    /// disconnected for longer than its expiry. Open it again under the same name, with
+    /// the same key and the last snapshot, so the link that was handed out keeps working.
+    /// Only if that name cannot be had does the session get a new link, which is then
+    /// logged ("Link: …") for whatever reads the journal.
+    async fn reopen(&mut self) -> Result<()> {
+        let mut req = self.open_request.clone();
+        req.custom_name = Some(self.name.clone());
+        if let Some(file) = &self.session_file {
+            req.restore_snapshot = file.load().map(Into::into);
+        }
+        let mut client = Self::connect(&self.origin).await?;
+        let reclaim = Some((self.name.clone(), self.token.clone()));
+        let resp = open_session(&mut client, req, reclaim, !self.slug_requested).await?;
+
+        let renamed = resp.name != self.name;
+        self.name = resp.name;
+        self.token = resp.token;
+        self.url = resp.url + "#" + &self.encryption_key;
+        self.write_url = self
+            .write_password
+            .as_ref()
+            .map(|write_password| self.url.clone() + "," + write_password);
+        // The terminals of the forgotten session went with it; the re-opened one asks
+        // for new ones where they were. Dropping the senders ends the old shells.
+        self.abandoned_shells
+            .extend(self.shells_tx.drain().map(|(id, _)| id.0));
+        self.save_link().await;
+        let link = self.write_url.as_deref().unwrap_or(&self.url);
+        if renamed {
+            warn!("session re-opened under a new link ➜ Link: {link}");
+        } else {
+            info!("session re-opened ➜ Link: {link}");
+        }
+        Ok(())
+    }
+
+    /// Keep the link in `<session dir>/link.json`, for the next start.
+    async fn save_link(&self) {
+        let Some(file) = &self.session_file else {
+            return;
+        };
+        file.save_link(SavedLink {
+            server: self.origin.clone(),
+            name: self.name.clone(),
+            token: self.token.clone(),
+            key: self.encryption_key.clone(),
+            write_password: self.write_password.clone(),
         })
+        .await;
+    }
+
+    /// Whether a message comes from a shell of a session the server forgot. Its last
+    /// message is `ClosedShell`, after which the id is free again.
+    fn from_abandoned_shell(&mut self, msg: &ClientMessage) -> bool {
+        match msg {
+            ClientMessage::Data(data) => self.abandoned_shells.contains(&data.id),
+            ClientMessage::ClosedShell(id) => self.abandoned_shells.remove(id),
+            _ => false,
+        }
     }
 
     /// Create a new gRPC client to the HTTP(S) origin.
@@ -233,6 +329,16 @@ impl Controller {
         let mut retries = 0;
         loop {
             if let Err(err) = self.try_channel().await {
+                if is_not_found(&err) {
+                    match self.reopen().await {
+                        Ok(()) => {
+                            retries = 0;
+                            last_retry = Instant::now();
+                            continue;
+                        }
+                        Err(reopen_err) => error!(%reopen_err, "could not re-open the session"),
+                    }
+                }
                 if last_retry.elapsed() >= Duration::from_secs(10) {
                     retries = 0;
                 }
@@ -273,6 +379,9 @@ impl Controller {
                 }
                 msg = self.output_rx.recv() => {
                     let msg = msg.context("unreachable: output_tx was closed?")?;
+                    if self.from_abandoned_shell(&msg) {
+                        continue;
+                    }
                     send_msg(&tx, msg).await?;
                     continue;
                 }
@@ -498,6 +607,51 @@ impl Controller {
         client.close(req).await?;
         Ok(())
     }
+}
+
+/// Open a session. `reclaim` is the name and token of a session this client opened
+/// before: if the server still holds it (the client was restarted, not the server), it
+/// is closed and opened afresh, which the token entitles us to do. When the name still
+/// cannot be had and `fallback` is set, a session is opened under a new random name.
+async fn open_session(
+    client: &mut SshxServiceClient<Channel>,
+    mut req: OpenRequest,
+    reclaim: Option<(String, String)>,
+    fallback: bool,
+) -> Result<OpenResponse> {
+    let mut err = match client.open(req.clone()).await {
+        Ok(resp) => return Ok(resp.into_inner()),
+        Err(status) => status,
+    };
+    if err.code() == Code::AlreadyExists {
+        if let Some((name, token)) = reclaim {
+            if client.close(CloseRequest { name, token }).await.is_ok() {
+                match client.open(req.clone()).await {
+                    Ok(resp) => return Ok(resp.into_inner()),
+                    Err(status) => err = status,
+                }
+            }
+        }
+    }
+    // Only a refusal of the name itself is worth a new one: anything else (server
+    // unreachable, internal error) is returned, and the caller tries again later.
+    let name_refused = matches!(
+        err.code(),
+        Code::AlreadyExists | Code::InvalidArgument | Code::Unauthenticated
+    );
+    if !fallback || !name_refused {
+        return Err(err.into());
+    }
+    warn!(%err, "could not open the session under its saved name, starting it under a new link");
+    req.custom_name = None;
+    Ok(client.open(req).await?.into_inner())
+}
+
+/// Whether the server answered that it does not know the session.
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<tonic::Status>())
+        .any(|status| status.code() == Code::NotFound)
 }
 
 /// Attempt to send a client message over an update channel.
